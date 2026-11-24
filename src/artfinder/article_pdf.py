@@ -21,6 +21,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import replace
+from difflib import SequenceMatcher
 from functools import cached_property, partial
 from itertools import chain
 from math import floor, inf
@@ -75,6 +76,18 @@ _FigureLayer = Literal["figure", "vectors", "image", "text"]
 _InlinePayloads = dict[int, tuple[bytes, bytes | None]]
 # PyMuPDF exports its encryption constants dynamically.
 _KEEP_ENCRYPTION: int = getattr(pymupdf, "PDF_ENCRYPT_KEEP")
+
+
+class _SeparatedCaption(TextBlockPDF):
+    """A caption opening split at a measured break; never stitch it backwards."""
+
+
+def _caption_part(lines: list[TextLinePDF], *, separated: bool = False) -> TextBlockPDF:
+    """Build a caption fragment using only the bounds of its retained lines."""
+    rect = Rect()
+    for line in lines:
+        rect.include_rect(line.rect)
+    return (_SeparatedCaption if separated else TextBlockPDF)(rect, lines)
 
 
 class _RenderCrop(NamedTuple):
@@ -3171,27 +3184,17 @@ class ArticlePDF:
             Separate figure-content and caption blocks, or the original block.
         """
 
+        def opening(line: TextLinePDF) -> re.Match[str] | None:
+            text = line.text.strip()
+            return cls._caption_opening(line, cls.CAPTION_PATTERN, text) or (
+                cls.TABLE_CAPTION_PATTERN.match(text)
+            )
+
+        parts: list[TextBlockPDF] = []
         for i, line in enumerate(block.lines):
-            if not (
-                cls._caption_opening(line, cls.CAPTION_PATTERN)
-                or cls.TABLE_CAPTION_PATTERN.match(line.text.strip())
-            ):
+            if not opening(line):
                 continue
             if not i:
-                # A single block can also hold *two* captions with a blank
-                # line between them. Keep both available to the caption and
-                # geometry passes, rather than discarding everything after one.
-                opening, cut = cls._cut_at_blank_line(block)
-                if cut:
-                    rest = block.lines[len(opening.lines):]
-                    match = cls._caption_opening(rest[0], cls.CAPTION_PATTERN) or (
-                        cls.TABLE_CAPTION_PATTERN.match(rest[0].text.strip())
-                    )
-                    if match and cls._caption_delimiter(match.group()):
-                        rect = Rect()
-                        for remaining in rest:
-                            rect.include_rect(remaining.rect)
-                        return opening, replace(block, rect=rect, lines=rest)
                 break
             leading = block.lines[:i]
             caption_lines = block.lines[i:]
@@ -3216,16 +3219,29 @@ class ArticlePDF:
             )
             if side_panels or labels_above:
                 groups = [[label] for label in leading] if side_panels else [leading]
-                parts: list[TextBlockPDF] = []
-                for lines in groups:
-                    rect = Rect()
-                    for label in lines:
-                        rect.include_rect(label.rect)
-                    parts.append(replace(block, rect=rect, lines=lines))
-                parts.append(replace(block, rect=caption_rect, lines=caption_lines))
+                parts.extend(_caption_part(lines) for lines in groups)
+                block = replace(block, rect=caption_rect, lines=caption_lines)
+                break
+            return (block,)
+        else:
+            return (block,)
+
+        # The caption portion can itself contain several openings, whether
+        # or not there were plot labels in front of it.
+        candidates: set[int] = set()
+        for j, later in enumerate(block.lines[1:], start=1):
+            match = opening(later)
+            if match and cls._caption_delimiter(match.group()):
+                candidates.add(j)
+        if candidates:
+            starts = [0, *cls._paragraph_breaks(block, before=candidates)]
+            if len(starts) > 1:
+                parts.extend(
+                    _caption_part(block.lines[start:end], separated=start > 0)
+                    for start, end in zip(starts, [*starts[1:], len(block.lines)])
+                )
                 return tuple(parts)
-            break
-        return (block,)
+        return (*parts, block)
 
     @classmethod
     def _join_word_lines(cls, block: TextBlockPDF) -> TextBlockPDF:
@@ -3551,7 +3567,7 @@ class ArticlePDF:
             rect = Rect()
             for line in kept:
                 rect.include_rect(line.rect)
-            result.append(TextBlockPDF(rect=rect, lines=kept))
+            result.append(replace(block, rect=rect, lines=kept))
         return tuple(result)
 
     @staticmethod
@@ -4432,10 +4448,7 @@ class ArticlePDF:
         lines = block.lines
         for k in range(1, len(lines)):
             if in_cells(lines[k]):
-                rect = Rect()
-                for line in lines[:k]:
-                    rect.include_rect(line.rect)
-                return TextBlockPDF(rect=rect, lines=lines[:k]), True
+                return _caption_part(lines[:k]), True
         return block, False
 
     @staticmethod
@@ -4507,7 +4520,17 @@ class ArticlePDF:
         return same_row and line.x0 <= end + 1 and line.x1 > end
 
     @classmethod
-    def _cut_at_blank_line(cls, block: TextBlockPDF) -> tuple[TextBlockPDF, bool]:
+    def _cut_at_paragraph_break(cls, block: TextBlockPDF) -> tuple[TextBlockPDF, bool]:
+        """Keep the first paragraph in a block opening with a caption."""
+        end = next(cls._paragraph_breaks(block), None)
+        if end is None:
+            return block, False
+        return _caption_part(block.lines[:end]), True
+
+    @classmethod
+    def _paragraph_breaks(
+        cls, block: TextBlockPDF, *, before: set[int] | None = None
+    ) -> Iterator[int]:
         """
         Internal method to end a caption block before the paragraph that follows.
 
@@ -4520,22 +4543,26 @@ class ArticlePDF:
         caption ends — the same test that keeps a following block out of it.
         Lines are compared by their `_line_core`: a superscript raises the top
         of its line and a subscript lowers its bottom, and on the caption's
-        second line either one would misread its leading.
+        second line either one would misread its leading. Without a blank line,
+        a short, centered final sentence followed by a first-line indent at
+        the margin also marks a paragraph break.
 
         Parameters
         ----------
         block : TextBlockPDF
             Block opening with a caption.
+        before : set[int] or None
+            Only split at these candidate line indices when separating two captions.
 
-        Returns
-        -------
-        tuple[TextBlockPDF, bool]
-            The block cut before the first line after a blank one, and whether
-            it was cut.
+        Yields
+        ------
+        int
+            Starting line index of each new paragraph.
         """
 
         lines = block.lines
         pitch: float | None = None
+        start = 0
         last = cls._line_core(lines[0])
         for k in range(1, len(lines)):
             rect = cls._line_core(lines[k])
@@ -4543,21 +4570,46 @@ class ArticlePDF:
             # A piece of the same line, split off at a change of font.
             if gap < 0.5 * min(rect.height, last.height):
                 continue
-            if pitch is None:
+            if pitch is None or (k == start + 1 and before is not None and k not in before):
                 pitch = gap
+                last = rect
+                continue
+            if before is not None and k not in before:
+                last = rect
+                continue
+            # A Word export can center the caption and justify the body at
+            # exactly the same leading. Check the full line boxes (not just
+            # their main-size spans) for alignment and a first-line indent.
+            tail = lines[k - 1].rect
+            new = lines[k].rect
+            indented = False
+            if (
+                k >= start + 2 and k + 1 < len(lines)
+                and lines[k - 2].rect.x0 + tail.height < tail.x0
+                and new.x0 + tail.height < tail.x0
+                and lines[k - 1].text.rstrip().endswith((".", "!", "?"))
+            ):
+                following = lines[k + 1].rect
+                indented = (
+                    abs(cls._line_core(lines[k + 1]).y1 - rect.y1 - pitch)
+                    <= max(1.0, cls.LINE_PITCH_TOLERANCE * pitch)
+                    and following.x0 + 0.5 * new.height < new.x0
+                    and abs(new.x1 - following.x1) <= cls.MARGIN
+                    and all(
+                        abs(line.rect.x0 + line.rect.x1 - tail.x0 - tail.x1) <= 2 * cls.MARGIN
+                        for line in lines[start:k - 1]
+                    )
+                )
             # Font metrics can move a line's core edge by a fraction of
             # a point even at constant leading; allow 1 pt of measurement
             # slack before treating the gap as an empty line.
-            elif gap > max(
+            if indented or gap > max(
                 cls.MAX_SINGLE_SPACING * last.height,
                 (1 + cls.LINE_PITCH_TOLERANCE) * pitch,
             ) + 1:
-                cut = Rect()
-                for line in lines[:k]:
-                    cut.include_rect(line.rect)
-                return TextBlockPDF(rect=cut, lines=lines[:k]), True
+                yield k
+                start = k
             last = rect
-        return block, False
 
     @classmethod
     def _strip_overlaid_caption_title(
@@ -4766,6 +4818,83 @@ class ArticlePDF:
                         )
         return captions
 
+    def _drop_listed_figure_copies(
+        self, captions: dict[int, tuple[FigureCaptionPDF, ...]]
+    ) -> None:
+        """Drop entries in a headed caption list that repeat an inline caption.
+
+        Parameters
+        ----------
+        captions : dict[int, tuple[FigureCaptionPDF, ...]]
+            Native candidates by page, before voting on caption typography.
+        """
+        labels = [c.label for candidates in captions.values() for c in candidates]
+        if len(labels) == len(set(labels)):
+            return
+        headings: dict[int, float] = {}
+        for page, candidates in captions.items():
+            for block in self._text_cache[page]:
+                if len(block.lines) != 1:
+                    continue
+                if re.fullmatch(
+                    r"(?:figure (?:captions|legends)|list of figures)\s*:?",
+                    block.text.strip(), re.IGNORECASE,
+                ):
+                    headings[page] = block.rect.y1
+                    break
+            else:
+                # Carry a list onto a caption-only page. A page containing a
+                # figure or intervening prose is not a continuation of the list.
+                if (
+                    page - 1 in headings and candidates
+                    and all(
+                        any(c.rect.contains(b.rect) for c in candidates)
+                        or self._is_running_matter(b.rect) for b in self._text_cache[page]
+                    )
+                    and not self._get_figure_graphics(
+                        page, [c.rect for c in candidates],
+                        self.get_paragraph_rects(page, copy_rects=False),
+                    )
+                ):
+                    headings[page] = -inf
+        if not headings:
+            return
+
+        # The list may have editorial differences from the printed caption.
+        # Require a delimited inline label as well as matching opening words:
+        # even 'Figure 2 shows the effect of ...' can open both a body reference
+        # and a legend. Do not let the bare reference suppress the legend.
+        def signature(caption: FigureCaptionPDF) -> tuple[tuple[str, tuple[str, ...]], list[str]]:
+            words = caption.text.casefold().split()
+            return (caption.label, tuple(words[:4])), words[4:]
+
+        inline: dict[tuple[str, tuple[str, ...]], list[list[str]]] = {}
+        for page, candidates in captions.items():
+            for c in candidates:
+                if page in headings and c.rect.y0 >= headings[page]:
+                    continue
+                if self._caption_delimiter(c.matched_pattern):
+                    key, tail = signature(c)
+                    inline.setdefault(key, []).append(tail)
+
+        def repeats(caption: FigureCaptionPDF) -> bool:
+            key, tail = signature(caption)
+            # Opening words index candidates; they do not establish that the
+            # remaining caption describes the same thing. Allow light edits
+            # in long legends, but keep ambiguous, nonidentical short ones.
+            return any(
+                tail == other or (
+                    min(len(tail), len(other)) >= 5
+                    and SequenceMatcher(None, tail, other, autojunk=False).ratio() >= 0.8
+                )
+                for other in inline.get(key, [])
+            )
+
+        for page, top in headings.items():
+            captions[page] = tuple(
+                c for c in captions[page] if c.rect.y0 < top or not repeats(c)
+            )
+
     def _find_captions(
         self, pattern: re.Pattern[str]
     ) -> dict[int, tuple[FigureCaptionPDF, ...]]:
@@ -4848,7 +4977,9 @@ class ArticlePDF:
 
                     # If only pattern was found, include the next block
                     pattern_text = match.group(0)
-                    if text == pattern_text:
+                    if text == pattern_text and not (
+                        i + 1 < num_blocks and isinstance(text_blocks[i + 1], _SeparatedCaption)
+                    ):
                         i += 1
                         if i == num_blocks:
                             warn("Figure caption not fully recognized")
@@ -4857,7 +4988,7 @@ class ArticlePDF:
 
                     block, cut = self._cut_at_table_row(block)
                     if not cut:
-                        block, cut = self._cut_at_blank_line(block)
+                        block, cut = self._cut_at_paragraph_break(block)
 
                     # Case 3: caption split in several blocks. Check if the first line
                     # of the next block is one line down from the last line of current block.
@@ -4885,6 +5016,9 @@ class ArticlePDF:
                         i += 1
                     while not cut and i < num_blocks:
                         next_block = text_blocks[i]
+                        if isinstance(next_block, _SeparatedCaption):
+                            i -= 1  # The outer loop must visit the confirmed opening.
+                            break
                         if self._continues_caption_column(block, next_block):
                             block = block + next_block
                             last_rect = next_block.lines[-1].rect
@@ -5024,6 +5158,8 @@ class ArticlePDF:
         for page_no in range(self.file.page_count):
             captions.update(_find_figure_captions_in_page(self._page(page_no)))
         captions = self._join_caption_pages(captions)
+        if pattern is self.CAPTION_PATTERN:
+            self._drop_listed_figure_copies(captions)
         # Body references can start like captions. Their opening font or size
         # usually differs from the dominant caption font.
         font_counts = Counter(

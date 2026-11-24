@@ -64,10 +64,73 @@ def test_caption_spacing_tolerates_small_font_metric_differences() -> None:
         ]
     )
 
-    kept, cut = ArticlePDF._cut_at_blank_line(block)
+    kept, cut = ArticlePDF._cut_at_paragraph_break(block)
 
     assert not cut
     assert kept == block
+
+
+@pytest.mark.parametrize("end, indent, cut", [(".", 10, True), (",", 10, False), (".", 0, False)])
+def test_centered_caption_before_indented_paragraph(end: str, indent: int, cut: bool) -> None:
+    """Both a finished centered line and a new paragraph indent are required."""
+    block = _block([
+        _line("Figure 1. First line", (100, 100, 400, 110)),
+        _line(f"centered ending{end}", (160, 112, 340, 122)),
+        _line("New line", (100 + indent, 124, 400, 134)),
+        _line("following line.", (100, 136, 400, 146)),
+    ])
+    kept, actual = ArticlePDF._cut_at_paragraph_break(block)
+    assert actual == cut
+    assert kept.lines == (block.lines[:2] if cut else block.lines)
+
+
+def test_distant_line_is_not_evidence_of_an_indent() -> None:
+    """A centered caption sentence before a blank line still belongs to the caption."""
+    lines = [
+        _line("Figure 1. First line", (100, 100, 400, 110)),
+        _line("centered ending.", (160, 112, 340, 122)),
+        _line("Another centered sentence.", (110, 124, 390, 134)),
+        _line("Unrelated line.", (100, 164, 390, 174)),
+    ]
+    kept, cut = ArticlePDF._cut_at_paragraph_break(_block(lines))
+    assert cut and kept.lines == lines[:3]
+
+
+def test_later_caption_survives_an_intervening_paragraph() -> None:
+    """The paragraph break ending figure 1 is not the break opening figure 2."""
+    lines = [
+        _line("Figure 1. First line", (100, 100, 400, 110)),
+        _line("centered ending.", (160, 112, 340, 122)),
+        _line("An indented paragraph", (110, 124, 400, 134)),
+        _line("continues here.", (100, 136, 400, 146)),
+        _line("Figure 2. Second caption.", (100, 170, 400, 180)),
+    ]
+    first, second = ArticlePDF._normalize_caption_block(_block(lines))
+    assert ArticlePDF._cut_at_paragraph_break(first)[0].lines == lines[:2]
+    assert second.lines == lines[4:]
+
+
+@pytest.mark.parametrize("leading_label", [False, True])
+def test_separated_openings_survive_stitching(tmp_path: Path, leading_label: bool) -> None:
+    """All three captions survive a same-leading break followed by a blank line."""
+    labels = [_line("Axis", (110, 75, 130, 85))] if leading_label else []
+    block = _block([
+        *labels,
+        _line("Figure 1. First line", (100, 100, 400, 110)),
+        _line("centered ending.", (160, 112, 340, 122)),
+        _line("Figure 2. New line", (110, 124, 400, 134)),
+        _line("continues here.", (100, 136, 400, 146)),
+        _line("Figure 3. Third caption.", (100, 170, 400, 180)),
+    ])
+    source = tmp_path / "three.pdf"
+    with pymupdf.open() as document:
+        document.new_page()
+        document.save(source)
+    with ArticlePDF(source) as article:
+        article._text_cache[0] = ArticlePDF._normalize_caption_block(block)
+        assert article.figure_captions == {
+            "1": "First line centered ending.", "2": "New line continues here.", "3": "Third caption.",
+        }
 
 
 @pytest.mark.parametrize("tail_x, is_cell", [(202, False), (230, True)])
