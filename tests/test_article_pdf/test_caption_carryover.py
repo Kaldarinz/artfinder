@@ -79,7 +79,7 @@ def test_unclaimed_graphics_can_still_carry_over(
 
 
 def test_caption_above_article_page_local_goldens() -> None:
-    """Check every page, including both parts hidden by the label-keyed API."""
+    """Check every page, keeping the multipart figure on its full legend’s page."""
     expected_rects: dict[str, list[float]] = json.loads(
         (TEST_PDFS_DIR / "figure_rects.json").read_text(encoding="utf-8")
     )[CAPTION_ABOVE_PDF]
@@ -88,7 +88,7 @@ def test_caption_above_article_page_local_goldens() -> None:
     )[CAPTION_ABOVE_PDF]
     labels_by_page = {
         7: ["1"],
-        8: ["1", "2"],
+        8: ["2"],
         10: ["3"],
         11: ["4", "5"],
         16: ["6"],
@@ -101,25 +101,6 @@ def test_caption_above_article_page_local_goldens() -> None:
             figures = article.get_figures(page_no)
             assert list(figures) == labels_by_page.get(page_no, [])
             for label, figure in figures.items():
-                if page_no == 7:
-                    # Figure 1 spans pages 8–9. The public dictionary retains
-                    # the last part ("Cont."); keep the first part covered too.
-                    rect = [
-                        130.50003051757812,
-                        423.3599853515625,
-                        464.6999816894531,
-                        726.1316528320312,
-                    ]
-                    caption = (
-                        "Typical cell surface topography imaged by semi-contact atomic"
-                        " force microscopy (AFM), for various groups of samples: (a)"
-                        " and (b) controls; (c) and (d) after instillation of 50 nm gold;"
-                        " (e) and (f) 49 nm silver; (g) and (h) 1 μm silver. Scan sizes:"
-                        " (a), (c), (e), (g) 10 × 10 μm 2; (b), (d), (f), (h) 2 × 2 μm 2."
-                    )
-                else:
-                    rect = expected_rects[label]
-                    caption = expected_captions[label]
-                assert tuple(figure.rect) == pytest.approx(tuple(rect))
-                assert figure.caption.text == caption
+                assert tuple(figure.rect) == pytest.approx(expected_rects[label])
+                assert figure.caption.text == expected_captions[label]
                 assert figure.rect.y0 > figure.caption.rect.y1

@@ -61,6 +61,26 @@ def test_caption_font_has_its_own_leading(
             assert caption.lines_no == line_count
 
 
+def test_inline_symbol_does_not_set_the_next_lines_leading() -> None:
+    """A tall glyph bridges native fragments, but cannot draw body text into the caption."""
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        for x, y, text in [(80, 100, "Figure 1. Measurements with several indicators,"),
+                           (80, 112, "including two text fragments and an image:"),
+                           (80, 129, "blue"), (116, 129, "is positive."),
+                           (80, 150, "This starts the body paragraph.")]:
+            page.insert_text((x, y), text, fontsize=10)
+        page.insert_image(pymupdf.Rect(102, 112, 114, 130), stream=b"P6\n1 1\n255\n\xff\0\0",
+                          keep_proportion=False)
+        data = doc.tobytes()
+    with ArticlePDF(data, identifier="inline-spacing") as article:
+        article._text_cache[0] = tuple(TextBlockPDF(line.rect, [line])
+                                       for b in article._text_cache[0] for line in b.lines)
+        caption, = article._figure_captions_cache[0]
+        assert caption.text.endswith("an image: blue is positive.")
+        assert caption.lines_no == 3
+
+
 @pytest.mark.parametrize("kind", ["Figure", "Table"])
 def test_size_distinguishes_same_family_body_reference(
     tmp_path: Path, kind: str

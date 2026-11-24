@@ -90,6 +90,14 @@ def _caption_part(lines: list[TextLinePDF], *, separated: bool = False) -> TextB
     return (_SeparatedCaption if separated else TextBlockPDF)(rect, lines)
 
 
+_Parts = tuple[tuple[int, Rect], ...]
+
+
+class _PartOverrides(NamedTuple):
+    removed: set[tuple[int, int]]  # Physical page and identity of the detected crop.
+    replacements: dict[int, list[Rect]]  # Physical page -> caller's crops.
+
+
 class _RenderCrop(NamedTuple):
     page: Page
     figure: FigurePDF
@@ -237,7 +245,7 @@ class ArticlePDF:
     holds the numeric components, and `supp` and `suffix` mark supplementary
     figures. A label run into a letter is not an opening: `Figure 1a shows`
     can be a body reference. See `_caption_opening` for separately captioned panels."""
-    _CONTINUED_CAPTION = re.compile(r"(?:\(\s*continued\.?\s*\)|continued)\.?", re.I)
+    _CONTINUED_CAPTION = re.compile(r"(?:\(\s*cont(?:inued)?\.?\s*\)|cont(?:inued)?)\.?", re.I)
     # Keep trailing S reserved for supplementary figures, not panel letters.
     _PANEL_CAPTION_PATTERN = re.compile(
         rf"{_FIGURE_CAPTION_START}{_CAPTION_NUMBER_PATTERN}"
@@ -423,11 +431,11 @@ class ArticlePDF:
         self._split_figures: dict[int, tuple[int, Rect] | None] = KeyedDict(self._split_figure)
         # Only pages involved in explicit continuations need label indices.
         self._caption_indices: dict[int, dict[str, int]] = KeyedDict(self._caption_indices_on_page)
-        # Published figure and original tuple: the detected page crop remains
-        # authoritative unless the caller explicitly replaces that tuple.
-        self._continued_owners: dict[
-            tuple[int, str], tuple[FigurePDF, tuple[tuple[int, Rect], ...]]
-        ] = {}
+        self._marker_labels: dict[int, tuple[str, ...]] = KeyedDict(self._marker_labels_on_page)
+        self._marker_anchors: dict[tuple[int, str], int | None] = {}
+        self._linked_markers: dict[tuple[int, str], tuple[int, Rect] | None] = {}
+        # Compare tuple identities without walking unchanged published runs.
+        self._published_parts: list[tuple[FigurePDF, _Parts, _Parts]] = []
         # Continued label -> (original caption page, crop on this page).
         self._continued_parts: dict[int, dict[str, tuple[int, Rect]]] = KeyedDict(
             self._continued_parts_on_page
@@ -1388,29 +1396,38 @@ class ArticlePDF:
         if isinstance(page_no, Page):
             page_no = cast(int, page_no.number)
         pages = range(self.file.page_count) if page_no is None else (page_no,)
-        result: list[Rect] = []
-        for index in pages:
-            figures = self._figures_cache.get(index)
-            if figures is None:
-                figures = self._primary_figures_on_page(index)
-            rects = [f.rect for f in figures]
-            for label, (owner, crop) in self._continued_parts[index].items():
-                published = self._continued_owners.get((owner, label))
-                if published is None or published[0].following_parts is published[1]:
-                    rects.append(crop)  # Same object as the detected part, even after in-place edits.
-                else:  # Respect a caller's replacement, including removed or rearranged parts.
-                    rects.extend(rect for n, rect in published[0].following_parts if n == index)
-            anchor = index + 1
-            if anchor < self.file.page_count and (
-                anchor in self._figures_cache or self._split_figures[anchor] is not None
-            ):
-                # Detection uses local geometry, but public marks and exports
-                # must both see edits to the resolved figure's parts.
-                rects.extend(rect for f in self._figures_cache[anchor]
-                             for n, rect in f.preceding_parts if n == index)
-            result.extend(copy(rect) if copy_rects else rect for rect in rects
-                          if clip is None or clip.contains(rect))
-        return result
+        overrides = self._part_overrides()
+        return [copy(r) if copy_rects else r for n in pages
+                for r in self._physical_figure_rects(n, overrides)
+                if clip is None or clip.contains(r)]
+
+    def _part_overrides(self) -> _PartOverrides:
+        """Route caller-replaced part tuples, including newly added parts, once per lookup."""
+        removed: set[tuple[int, int]] = set()
+        replacements: dict[int, list[Rect]] = {}
+        for figure, before, after in self._published_parts:
+            for parts, original in ((figure.preceding_parts, before), (figure.following_parts, after)):
+                if parts is not original:
+                    removed.update((n, id(rect)) for n, rect in original)
+                    for n, rect in parts:
+                        replacements.setdefault(n, []).append(rect)
+        return _PartOverrides(removed, replacements)
+
+    def _physical_figure_rects(self, page_no: int, overrides: _PartOverrides) -> Iterator[Rect]:
+        """Yield local crops and parts on this page without publishing unrelated figures."""
+        figures = self._figures_cache.get(page_no)
+        if figures is None:
+            figures = self._primary_figures_on_page(page_no)
+        yield from (f.rect for f in figures)
+        for _, crop in self._continued_parts[page_no].values():
+            if (page_no, id(crop)) not in overrides.removed:
+                yield crop
+        next_page = page_no + 1
+        if next_page < self.file.page_count and (split := self._split_figures[next_page]):
+            crop = split[1]
+            if (page_no, id(crop)) not in overrides.removed:
+                yield crop
+        yield from overrides.replacements.get(page_no, ())
 
     def get_figures(
         self,
@@ -2909,6 +2926,7 @@ class ArticlePDF:
 
         with self._marked_copy(output_path) as marked:
             pages = range(self.file.page_count) if page_number is None else (page_number,)
+            overrides = self._part_overrides() if "all" in elements or "figures" in elements else None
             for index in pages:
                 page = cast(Page, marked[index])
                 page_no = page.number
@@ -2937,7 +2955,8 @@ class ArticlePDF:
                         if not self.footer_rect.is_empty:
                             rects.append(self.footer_rect)
                     if element in [DocumentElementsPDF.ALL, DocumentElementsPDF.FIGURE]:
-                        rects.extend(self.get_figure_rects(page_no, copy_rects=False))
+                        assert overrides is not None
+                        rects.extend(self._physical_figure_rects(page_no, overrides))
                     if element in [DocumentElementsPDF.ALL, DocumentElementsPDF.TABLE]:
                         rects.extend(
                             self.get_table_rects(page_no, copy_rects=False)
@@ -4895,6 +4914,47 @@ class ArticlePDF:
                 c for c in captions[page] if c.rect.y0 < top or not repeats(c)
             )
 
+    def _inline_symbol_row(
+        self, page_no: int, first: TextBlockPDF, second: TextBlockPDF, previous: Rect,
+        pitch: float,
+    ) -> TextLinePDF | None:
+        """Recover a caption row whose inline picture separates text and increases leading.
+
+        Parameters
+        ----------
+        page_no : int
+            Page containing the caption and candidate image.
+        first, second : TextBlockPDF
+            Consecutive text fragments on either side of the image.
+        previous : Rect
+            Last confirmed caption row.
+        pitch : float
+            Measured caption leading, before inserting the image.
+
+        Returns
+        -------
+        TextLinePDF | None
+            The native text of both fragments with bounds enclosing the symbol,
+            or None if the image does not account for the gap in both directions.
+        """
+        if len(first.lines) != 1 or len(second.lines) != 1 or isinstance(second, _SeparatedCaption):
+            return None
+        left, right = first.lines[0], second.lines[0]
+        a, b = left.rect, right.rect
+        h = a.height
+        if not (abs(a.y1 - b.y1) <= self.MARGIN and 0 < b.x0 - a.x1 <= 3 * h
+                and previous.x0 - self.MARGIN <= a.x0 < b.x1 <= previous.x1 + self.MARGIN
+                and a.y0 >= previous.y1 - self.MARGIN and a.y1 - previous.y1 <= pitch + h):
+            return None
+        for image in self._images_cache[page_no]:
+            r = image.rect
+            if (not r.is_empty and self._is_beside(r, a)
+                    and abs(r.x0 - a.x1) <= h / 2 and abs(b.x0 - r.x1) <= h / 2
+                    and max(r.height, r.width) <= 2 * h
+                    and a.y1 - previous.y1 - max(0.0, a.y0 - r.y0) <= pitch + self.MARGIN):
+                return replace(left, rect=a | r | b, spans=left.spans + right.spans)
+        return None
+
     def _find_captions(
         self, pattern: re.Pattern[str]
     ) -> dict[int, tuple[FigureCaptionPDF, ...]]:
@@ -5019,6 +5079,17 @@ class ArticlePDF:
                         if isinstance(next_block, _SeparatedCaption):
                             i -= 1  # The outer loop must visit the confirmed opening.
                             break
+                        if caption_pitch is not None and caption_pitch > 0 and i + 1 < num_blocks:
+                            symbol_row = self._inline_symbol_row(
+                                page.number, next_block, text_blocks[i + 1], last_rect, caption_pitch
+                            )
+                            if symbol_row is not None:
+                                block = block + symbol_row
+                                # Keep the glyph in the crop but measure subsequent
+                                # leading from the native text, not the taller glyph.
+                                last_rect = next_block.rect | text_blocks[i + 1].rect
+                                i += 2
+                                continue
                         if self._continues_caption_column(block, next_block):
                             block = block + next_block
                             last_rect = next_block.lines[-1].rect
@@ -6377,8 +6448,16 @@ class ArticlePDF:
                 continue
             if self._figure_rect_on_previous_page(page_no, caption) is not None:
                 continue
+            marker = self._is_continuation_marker(caption)
             for cluster_index, cluster in enumerate(clusters):
                 distance = self._caption_distance(cluster.reach, caption.rect)
+                # A short continuation marker at the column margin may sit
+                # below a centered plot without overlapping it horizontally.
+                if (distance is None and marker
+                        and 0 <= caption.rect.y0 - cluster.reach.y1 <= caption.rect.height):
+                    offset = self._gap_between(cluster.reach, caption.rect)
+                    if offset <= caption.rect.width:
+                        distance = offset
                 if (
                     distance is None
                     or distance > self._max_caption_distance(cluster.reach, caption.rect)
@@ -6561,8 +6640,57 @@ class ArticlePDF:
             indices[caption.label] = -1 if caption.label in indices else i
         return indices
 
+    @classmethod
+    def _is_continuation_marker(cls, caption: FigureCaptionPDF) -> bool:
+        """A short printed marker, not a full legend mentioning a continuation."""
+        return cls._CONTINUED_CAPTION.fullmatch(caption.text.strip()) is not None
+
+    def _marker_labels_on_page(self, page_no: int) -> tuple[str, ...]:
+        """List marker labels in reading order without indexing ordinary captions."""
+        return tuple(c.label for c in self._figure_captions_cache[page_no]
+                     if self._is_continuation_marker(c))
+
+    def _marker_anchor(self, page_no: int, label: str) -> int | None:
+        """Find the unique full legend bordering this uninterrupted run of markers.
+
+        Parameters
+        ----------
+        page_no : int
+            Physical page with an unambiguous marker for the label.
+        label : str
+            Figure label shared by the markers and the full legend.
+
+        Returns
+        -------
+        int | None
+            Full legend's page, or None for a missing or ambiguous owner.
+        """
+        key = page_no, label
+        if key not in self._marker_anchors:
+            markers = [page_no]
+            anchors = []
+            ambiguous = False
+            for step in (-1, 1):
+                n = page_no + step
+                while 0 <= n < self.file.page_count:
+                    idx = self._caption_indices[n].get(label)
+                    if idx is None:
+                        break
+                    if idx < 0:  # Two contenders on this boundary, not an absent label.
+                        ambiguous = True
+                        break
+                    caption = self._figure_captions_cache[n][idx]
+                    if not self._is_continuation_marker(caption):
+                        anchors.append(n)
+                        break
+                    markers.append(n)
+                    n += step
+            owner = anchors[0] if not ambiguous and len(anchors) == 1 else None
+            self._marker_anchors.update(((n, label), owner) for n in markers)
+        return self._marker_anchors[key]
+
     def _continued_parts_on_page(self, page_no: int) -> dict[str, tuple[int, Rect]]:
-        """Link explicit continuation captions to matched graphics on adjacent pages.
+        """Resolve only the matched page crops between a marker and its full legend.
 
         Parameters
         ----------
@@ -6572,46 +6700,31 @@ class ArticlePDF:
         Returns
         -------
         dict[str, tuple[int, Rect]]
-            Original caption page and current crop, keyed by figure label.
+            Owning page and crop on this page, by figure label.
         """
-        # Walk back only while a matching predecessor is itself a marker.
-        # Resolve the pending boundaries forward so a cold lookup never nests
-        # cache factories, and an orphan marker never becomes an owner.
-        pending: list[tuple[int, list[tuple[str, int, int, bool]]]] = []
-        n = page_no
-        while n > 0 and n not in self._continued_parts:
-            links = []
-            for idx, caption in enumerate(self._figure_captions_cache[n]):
-                if not self._CONTINUED_CAPTION.fullmatch(caption.text.strip()):
-                    continue
-                label = caption.label
-                prev = self._caption_indices[n - 1].get(label, -1)
-                if prev < 0 or self._caption_indices[n][label] != idx:
-                    continue
-                text = self._figure_captions_cache[n - 1][prev].text.strip()
-                extends = self._CONTINUED_CAPTION.fullmatch(text) is not None
-                links.append((label, idx, prev, extends))
-            pending.append((n, links))
-            if not any(extends for _, _, _, extends in links):
-                break
-            n -= 1
+        return {label: part for label in self._marker_labels[page_no]
+                if (part := self._marker_part(page_no, label)) is not None}
 
-        for n, links in reversed(pending):
-            parts: dict[str, tuple[int, Rect]] = {}
-            for label, idx, prev, extends in links:
-                owner = n - 1
-                if extends:
-                    prior = self._continued_parts.get(owner, {}).get(label)
-                    if prior is None:
-                        continue
-                    owner = prior[0]
-                if prev not in self._figure_matches_cache[n - 1]:
-                    continue
-                rect = self._figure_matches_cache[n].get(idx)
-                if rect is not None:
-                    parts[label] = owner, copy(rect)
-            self._continued_parts[n] = parts
-        return self._continued_parts.get(page_no, {})
+    def _marker_part(self, page_no: int, label: str) -> tuple[int, Rect] | None:
+        """Resolve one label without matching unrelated figures on neighboring pages."""
+        if label not in self._marker_labels[page_no] or self._caption_indices[page_no][label] < 0:
+            return None
+        owner = self._marker_anchor(page_no, label)
+        if owner is None:
+            return None
+        step = 1 if page_no > owner else -1
+        # Start at the nearest known boundary. A missing graphics match
+        # breaks the chain even when all the printed labels agree.
+        n = page_no
+        while n != owner and (n, label) not in self._linked_markers:
+            n -= step
+        linked = (self._caption_indices[n][label] in self._figure_matches_cache[n]
+                  if n == owner else self._linked_markers[n, label] is not None)
+        for n in range(n + step, page_no + step, step):
+            rect = self._figure_matches_cache[n].get(self._caption_indices[n][label]) if linked else None
+            linked = rect is not None
+            self._linked_markers[n, label] = (owner, copy(rect)) if rect is not None else None
+        return self._linked_markers[page_no, label]
 
     def _primary_figures_on_page(self, page_no: int) -> tuple[FigurePDF, ...]:
         """Exclude confirmed continuation markers, but not captions carried from another page."""
@@ -6622,36 +6735,47 @@ class ArticlePDF:
         hidden = {id(c) for c in self._figure_captions_cache[page_no] if c.label in continued}
         return tuple(f for f in figures if id(f.caption) not in hidden)
 
+    def _marker_crops(self, pages: range, owner: int, label: str) -> Iterator[tuple[int, Rect]]:
+        """Yield consecutive crops belonging to this figure, starting nearest the owner."""
+        for n in pages:
+            part = self._marker_part(n, label)
+            if part is None or part[0] != owner:
+                break
+            # A marker can itself caption a panel sequence split at the
+            # previous page break. Keep both in the direction of this walk.
+            caption = self._figure_captions_cache[n][self._caption_indices[n][label]]
+            split = self._split_crop(n, caption)
+            if split is not None and n > owner:
+                yield n - 1, split
+            yield n, part[1]
+            if split is not None and n < owner:
+                yield n - 1, split
+
+    def _split_crop(self, page_no: int, caption: FigureCaptionPDF) -> Rect | None:
+        """Return the inferred crop on the preceding page for this local caption."""
+        split = self._split_figures[page_no]
+        if split is not None and self._figure_captions_cache[page_no][split[0]] is caption:
+            return split[1]
+        return None
+
     def _figures_with_parts(self, page_no: int) -> tuple[FigurePDF, ...]:
         """Keep multipart figures on the primary page, with their original caption."""
         figures = self._primary_figures_on_page(page_no)
-        if not figures:
-            return figures
-        split = self._split_figures[page_no]
-        if split is None and (
-            page_no + 1 == self.file.page_count or not self._continued_parts[page_no + 1]
-        ):
-            return figures
-        captions = self._figure_captions_cache[page_no]
-        local = {id(c) for c in captions}
+        local = {id(c) for c in self._figure_captions_cache[page_no]}
         result = []
         for figure in figures:
-            if id(figure.caption) not in local:  # caption carried to next page
+            if id(figure.caption) not in local:  # Caption carried to the next page.
                 result.append(figure)
                 continue
             label = figure.caption.label
-            if split is not None and figure.caption is captions[split[0]]:
-                figure = replace(figure, preceding_parts=((page_no - 1, split[1]),))
-            following = []
-            for n in range(page_no + 1, self.file.page_count):
-                part = self._continued_parts[n].get(label)
-                if part is None or part[0] != page_no:
-                    break
-                following.append((n, part[1]))
-            if following:
-                figure = replace(figure, following_parts=tuple(following))
-                self._continued_owners[page_no, label] = figure, figure.following_parts
+            before = tuple(self._marker_crops(range(page_no - 1, -1, -1), page_no, label))[::-1]
+            if (split := self._split_crop(page_no, figure.caption)) is not None:
+                before += ((page_no - 1, split),)
+            after = tuple(self._marker_crops(range(page_no + 1, self.file.page_count), page_no, label))
+            if before or after:
+                figure = replace(figure, preceding_parts=before, following_parts=after)
             result.append(figure)
+        self._published_parts.extend((f, f.preceding_parts, f.following_parts) for f in result)
         return tuple(result)
 
     def _get_figures_from_page(
