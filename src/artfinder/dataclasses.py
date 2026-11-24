@@ -665,12 +665,15 @@ class Size:
     max: float
 
 
+CaptionFont = tuple[int, int, str, float]
+
+
 @dataclass(frozen=True)
 class FigureCaptionPDF:
     matched_pattern: str
     label: str
     text: str
-    font_props: tuple[int, int, str, float]
+    font_props: CaptionFont
     lines_no: int
     rect: Rect
     continuations: tuple[tuple[int, Rect], ...] = ()

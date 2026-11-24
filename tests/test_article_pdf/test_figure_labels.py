@@ -51,6 +51,73 @@ def _numbered_line(page_no: int) -> TextLinePDF:
     )
 
 
+@pytest.mark.parametrize(
+    ("references", "delimiter"),
+    [((1, 1, 1), ""), ((1, 2), ":")],
+    ids=["repeated-references-undelimited-legends", "equal-coverage-delimited-legends"],
+)
+def test_caption_font_vote(references: tuple[int, ...], delimiter: str) -> None:
+    """References printed first must not outvote a better-supported legend style."""
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        for i, label in enumerate(references):
+            page.insert_text((50, 80 + 40 * i), f"Figure {label} shows the result.")
+        for label in (1, 2):
+            page.insert_text((50, 240 + 60 * label), f"Figure {label}{delimiter} Spectrum.",
+                             fontname="tiro", fontsize=9)
+        with ArticlePDF(doc.tobytes(), identifier="caption-vote") as article:
+            assert article.figure_captions == {"1": "Spectrum.", "2": "Spectrum."}
+            assert len(article.get_figure_caption_rects(0)) == 2
+
+
+def test_caption_font_vote_preserves_multipart_legend() -> None:
+    """A continuation marker distinguishes undelimited captions from a reference."""
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((80, 225), "Figure 1 shows the result.")
+        for n, legend in enumerate(("Spectrum.", "(continued)"), 1):
+            page = doc.new_page()
+            page.draw_rect(Rect(80, 100, 200 + 5 * n, 200), fill=(1, 0, 0))
+            page.insert_text((80, 225), f"Figure 1 {legend}", fontname="tiro")
+        with ArticlePDF(doc.tobytes(), identifier="multipart-font-vote") as article:
+            assert not article.get_figure_caption_rects(0)
+            figure = article.get_figures(1)["1"]
+            assert figure.caption.text == "Spectrum."
+            assert figure.following_parts == ((2, Rect(80, 100, 210, 200)),)
+
+
+@pytest.mark.parametrize("marker_first", [False, True])
+def test_separately_styled_marker_does_not_compete_with_legend(marker_first: bool) -> None:
+    """A differently styled continuation stays with its legend in either order."""
+    crop = Rect(80, 100, 205, 200)
+    with pymupdf.open() as doc:
+        for marker in (marker_first, not marker_first):
+            page = doc.new_page()
+            page.draw_rect(crop, fill=(1, 0, 0))
+            page.insert_text((80, 225), "Figure 1. " + ("(continued)" if marker else "Spectrum."),
+                             fontname="helv" if marker else "tiro")
+        with ArticlePDF(doc.tobytes(), identifier="separate-marker-font") as article:
+            figure = article.get_figures(int(marker_first))["1"]
+            assert article.figure_captions == {"1": "Spectrum."}
+            if marker_first:
+                assert figure.preceding_parts == ((0, crop),)
+            else:
+                assert figure.following_parts == ((1, crop),)
+
+
+def test_marker_only_font_cannot_bridge_caption_and_body_sizes() -> None:
+    """Only a full opening can center the tolerance window for caption size."""
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        for n, (text, size) in enumerate([
+            ("Figure 1. (continued)", 10.5), ("Figure 1. Spectrum.", 10.0),
+            ("Figure 2. Detail.", 10.0), ("Figure 1 shows the result.", 11.0),
+        ]):
+            page.insert_text((80, 120 + 70 * n), text, fontsize=size)
+        with ArticlePDF(doc.tobytes(), identifier="marker-font-size") as article:
+            rects = article.get_figure_caption_rects(0)
+            assert len(rects) == 3 and all(rect.y1 < 300 for rect in rects)
+
+
 class TestCaptionLabel:
     """Tests for the label derived from a caption's opening words."""
 

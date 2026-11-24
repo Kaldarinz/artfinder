@@ -51,6 +51,7 @@ else:
 from artfinder._raster_captions import read_raster_caption
 from artfinder._split_figures import PanelMark, continues_panel_sequence
 from artfinder.dataclasses import (
+    CaptionFont,
     DocumentElementsPDF,
     DrawingObjectPDF,
     FigureCaptionPDF,
@@ -4336,8 +4337,11 @@ class ArticlePDF:
             page_no: tuple(caption for caption in page_captions if clear_opening(caption))
             for page_no, page_captions in captions.items()
         }
+        # A marker identifies a local crop, not the full legend: the latter
+        # may still need to be read from pixels on another page.
         clear_labels = {
             caption.label for page_captions in clear.values() for caption in page_captions
+            if not self._is_continuation_marker(caption)
         }
         raster_labels: set[str] = set()
         recovered: dict[int, list[FigureCaptionPDF]] = {}
@@ -4390,7 +4394,8 @@ class ArticlePDF:
         if not recovered:
             return captions
         for page_no, page_captions in captions.items():
-            native = tuple(caption for caption in page_captions if caption.label not in raster_labels)
+            native = tuple(caption for caption in page_captions
+                           if caption.label not in raster_labels or self._is_continuation_marker(caption))
             raster_captions = recovered.get(page_no)
             captions[page_no] = (
                 tuple(sorted(
@@ -5233,49 +5238,66 @@ class ArticlePDF:
             self._drop_listed_figure_copies(captions)
         # Body references can start like captions. Their opening font or size
         # usually differs from the dominant caption font.
-        font_counts = Counter(
-            caption.font_props
-            for page_captions in captions.values()
-            for caption in page_captions
-        )
-        if not font_counts:
+        # Count each label once per style: several paragraphs can refer to
+        # the same figure. For equal coverage prefer the style with more
+        # delimited labels ("Figure 1." rather than "Figure 1 shows ...").
+        openings = tuple(chain.from_iterable(captions.values()))
+        label_counts = Counter(item.label for item in openings)
+        if len(label_counts) == len(openings) or len({item.font_props for item in openings}) <= 1:
+            return captions  # No candidate could be removed by the vote.
+
+        def same_style(a: CaptionFont, b: CaptionFont) -> bool:
+            # A PDF transform can vary the nominal size between pages.
+            return a[:3] == b[:3] and abs(a[3] - b[3]) <= self.FONT_SIZE_TOLERANCE
+
+        # A standalone continuation marker is not a competing full legend.
+        # Keep it even when a publisher changes fonts between parts; it can
+        # corroborate a style only when that style also has the full opening.
+        markers: set[int] = set()
+        continued: dict[CaptionFont, set[str]] = {}
+        by_font: dict[CaptionFont, list[FigureCaptionPDF]] = {}
+        for item in openings:
+            if pattern is self.CAPTION_PATTERN and self._is_continuation_marker(item):
+                markers.add(id(item))
+                continued.setdefault(item.font_props, set()).add(item.label)
+                label_counts[item.label] -= 1
+            else:
+                by_font.setdefault(item.font_props, []).append(item)
+        if len(by_font) <= 1 or (markers and all(count <= 1 for count in label_counts.values())):
             return captions
-        # PDF transforms can vary a nominal size slightly between pages.
-        # Count nearby sizes together, without merging body and caption sizes.
-        most_common_flag = max(
-            font_counts,
-            key=lambda props: sum(
-                count
-                for other, count in font_counts.items()
-                if props[:3] == other[:3]
-                and abs(props[3] - other[3]) <= self.FONT_SIZE_TOLERANCE
-            ),
-        )
+
+        evidence = {
+            font: ({item.label for item in group},
+                   {item.label for item in group if self._caption_delimiter(item.matched_pattern)})
+            for font, group in by_font.items()
+        }
+
+        def coverage(font: CaptionFont) -> tuple[int, int, int]:
+            labels: set[str] = set()
+            punctuated: set[str] = set()
+            parts: set[str] = set()
+            for other, (full, punct) in evidence.items():
+                if same_style(font, other):
+                    labels.update(full)
+                    punctuated.update(punct)
+            for other, marked in continued.items():
+                if same_style(font, other):
+                    parts.update(marked)
+            return len(labels), len(punctuated), len(parts & labels)
+
+        dominant_font = max(by_font, key=coverage)
         # A caption set in another font is still kept when it is the only
         # opening anywhere with its label: an author can type `Figure 1.` in
         # bold and `Fig. 2` in the body font. A paragraph starting with
         # `Fig. N` refers to a figure whose own caption carries the same label.
-        label_counts = Counter(
-            caption.label
-            for page_captions in captions.values()
-            for caption in page_captions
-        )
-        result = {
+        return {
             page_no: tuple(
-                [
-                    caption
-                    for caption in page_captions
-                    if (
-                        caption.font_props[:3] == most_common_flag[:3]
-                        and abs(caption.font_props[3] - most_common_flag[3])
-                        <= self.FONT_SIZE_TOLERANCE
-                    )
-                    or label_counts[caption.label] == 1
-                ]
+                caption for caption in page_captions
+                if (label_counts[caption.label] == 1 or id(caption) in markers
+                    or same_style(caption.font_props, dominant_font))
             )
             for page_no, page_captions in captions.items()
         }
-        return result
 
     @staticmethod
     def _font_family(font: str) -> str:

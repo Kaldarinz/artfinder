@@ -2,6 +2,7 @@
 Tests for ArticlePDF table detection.
 """
 
+import pymupdf
 import pytest
 from pathlib import Path
 from artfinder.article_pdf import ArticlePDF
@@ -71,6 +72,22 @@ class TestTableCaptions:
             / "laser-ablation synthesis of colloidal zrn nanoparticles in different liquids.pdf"
         ) as article:
             assert article.tables == {}
+
+
+def test_continued_table_does_not_replace_primary_caption() -> None:
+    """Tables have no multipart linker: a differently styled marker is not the primary table."""
+    with pymupdf.open() as doc:
+        for n, (text, font) in enumerate([("Measurements.", "tiro"), ("(continued)", "helv")]):
+            page = doc.new_page()
+            y = 140 + 180 * n
+            page.insert_text((80, y), f"Table 1. {text}", fontname=font)
+            for row, (name, value) in enumerate([(f"Sample {n + 1}", "42"), ("A", "1.0")]):
+                page.insert_text((80, y + 27 + 12 * row), name)
+                page.insert_text((150, y + 27 + 12 * row), value)
+        with ArticlePDF(doc.tobytes(), identifier="table-marker") as article:
+            assert article.table_captions == {"1": "Measurements."}
+            assert article.tables["1"] is article.get_tables(0)["1"]
+            assert not article.get_tables(1)
 
 
 class TestTableSide:

@@ -53,6 +53,24 @@ def test_extracts_components_of_raster_figure(tmp_path: Path, tesseract: None) -
         assert result["3"].is_file()
 
 
+def test_native_marker_does_not_hide_raster_legend(tmp_path: Path, tesseract: None) -> None:
+    """Recover the embedded primary legend and link its native continuation."""
+    pdf = tmp_path / "continued-raster.pdf"
+    _raster_pdf(pdf)
+    crop = Rect(60, 60, 340, 200)
+    with pymupdf.open(pdf) as doc:
+        page = doc.new_page(pno=0, width=400, height=400)
+        page.insert_text((60, 260), "Figure 3 shows the measurements discussed below.")
+        page = doc.new_page(width=400, height=400)
+        page.draw_rect(crop, fill=(1, 0, 0))
+        page.insert_text((60, 230), "Figure 3. (continued)", fontname="tiro")
+        data = doc.tobytes()
+    with ArticlePDF(data, identifier="continued-raster") as article:
+        assert article.figure_captions == {"3": "Embedded plot."}
+        assert not article.get_figure_caption_rects(0)
+        assert article.get_figures(1)["3"].following_parts == ((2, crop),)
+
+
 def test_ignores_raster_plot_annotation(tmp_path: Path, tesseract: None) -> None:
     """A label-like annotation inside the plot is not its caption."""
     pdf = tmp_path / "annotation.pdf"
