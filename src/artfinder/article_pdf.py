@@ -23,7 +23,7 @@ from copy import copy, deepcopy
 from dataclasses import replace
 from difflib import SequenceMatcher
 from functools import cached_property, partial
-from itertools import chain
+from itertools import accumulate, chain
 from math import floor, inf
 from os import PathLike
 from pathlib import Path
@@ -5738,8 +5738,49 @@ class ArticlePDF:
             if min(rect.width, rect.height) < self.MAX_HAIRLINE_WIDTH
             or max(rect.width, rect.height) < self.MIN_FIGURE_SIDE
         ]
-        # Union-find over pieces touching within `MARGIN`.
-        parent = {i: i for i in pieces}
+        # A connected frame cannot cross a blank strip wider than MARGIN.
+        # Discard whole bands that cannot enclose even one text rectangle on
+        # this axis. In particular, don't compare all the short vector strokes
+        # of a dense plot to each other just to discover it contains no caption.
+        if len(pieces) < 2:
+            return set()
+
+        def frame_bands(
+            intervals: list[tuple[float, float, int]], text_spans: list[tuple[float, float]]
+        ) -> list[tuple[float, float, int]]:
+            intervals.sort()
+            retained: list[tuple[float, float, int]] = []
+            first = 0
+            while first < len(intervals):
+                low, high, _ = intervals[first]
+                stop = first + 1
+                while stop < len(intervals) and intervals[stop][0] - high <= self.MARGIN:
+                    high = max(high, intervals[stop][1])
+                    stop += 1
+                if stop - first >= 2 and any(low <= a and b <= high for a, b in text_spans):
+                    if first == 0 and stop == len(intervals):
+                        return intervals
+                    retained.extend(intervals[first:stop])
+                first = stop
+            return retained
+
+        y_intervals = frame_bands(
+            [(drawing_rects[i].y0, drawing_rects[i].y1, i) for i in pieces],
+            [(r.y0, r.y1) for r in text_rects],
+        )
+        if not y_intervals:
+            return set()
+        x_intervals = frame_bands(
+            [(drawing_rects[i].x0, drawing_rects[i].x1, i) for _, _, i in y_intervals],
+            [(r.x0, r.x1) for r in text_rects],
+        )
+        if not x_intervals:
+            return set()
+
+        # Union-find over the survivors; keep both projection orders for the sweep.
+        parent = {i: i for _, _, i in x_intervals}
+        if len(y_intervals) != len(x_intervals):
+            y_intervals = [interval for interval in y_intervals if interval[2] in parent]
 
         def root(i: int) -> int:
             while parent[i] != i:
@@ -5755,11 +5796,7 @@ class ArticlePDF:
             # constant to both axes, so need not be subtracted.
             return sum(bisect_right(starts, end + self.MARGIN) for _, end, _ in intervals)
 
-        intervals = min(
-            sorted((drawing_rects[i].x0, drawing_rects[i].x1, i) for i in pieces),
-            sorted((drawing_rects[i].y0, drawing_rects[i].y1, i) for i in pieces),
-            key=sweep_cost,
-        )
+        intervals = min(x_intervals, y_intervals, key=sweep_cost)
         for n, (_, end, i) in enumerate(intervals):
             rect = drawing_rects[i]
             for pos in range(n + 1, len(intervals)):
@@ -5769,7 +5806,7 @@ class ArticlePDF:
                 if self._gap_between(rect, drawing_rects[j]) <= self.MARGIN:
                     parent[root(i)] = root(j)
         outlines: dict[int, list[int]] = {}
-        for i in pieces:
+        for i in parent:
             outlines.setdefault(root(i), []).append(i)
 
         result: set[int] = set()
@@ -5830,7 +5867,6 @@ class ArticlePDF:
 
         page_rect = cast(Rect, self._page(page_no).rect)
         page_area = page_rect.get_area()
-        table_rects = self.get_table_rects(page_no, copy_rects=False)
         # Each candidate goes with the width of the stroke it is painted with:
         # a line of a plot can be drawn thicker than its path is wide.
         candidates = [
@@ -5848,6 +5884,9 @@ class ArticlePDF:
             candidate for i, candidate in enumerate(candidates) if i not in frame_pieces
         ]
         candidates += [(rect, 0.0) for rect in self.get_image_rects(page_no)]
+        if not candidates:
+            return []
+        table_rects = self.get_table_rects(page_no, copy_rects=False)
         # A box drawn around a caption, too close to it on every side to hold a
         # figure. Its edges can be drawn as separate shapes as thick as a
         # hairline, and one lying just under the caption is nearer to it than
@@ -5865,6 +5904,16 @@ class ArticlePDF:
             )
             < self.MIN_FIGURE_SIDE
         ]
+
+        # All the detailed tests below the page filters require vertical
+        # overlap with a box, except for a separator just below a caption.
+        # Index the intervals once, rather than walking every caption/paragraph
+        # for each of the (sometimes thousands of) tiny strokes in a plot.
+        bands = [(box.y0, box.y1) for box in chain(table_rects, paragraph_rects, caption_frames)]
+        bands.extend((c.y0, c.y1 + self.FIGURE_GRAPHICS_GAP) for c in caption_rects)
+        bands.sort()
+        starts = [top for top, _ in bands]
+        max_bottom = list(accumulate((bottom for _, bottom in bands), max, initial=-inf))
 
         result: list[Rect] = []
         possible_separators: set[int] = set()
@@ -5887,6 +5936,11 @@ class ArticlePDF:
             if not self.header_rect.is_empty and rect.y1 <= self.header_rect.y1 + self.MARGIN:
                 continue
             if not self.footer_rect.is_empty and rect.y0 >= self.footer_rect.y0 - self.MARGIN:
+                continue
+            # Of the bands starting at or above this stroke's bottom, even
+            # the lowest ends above its top. Equality still needs checking.
+            if max_bottom[bisect_right(starts, rect.y1)] < rect.y0:
+                result.append(rect)
                 continue
             if any(
                 self._fraction_inside(rect, table) > self.MIN_TABLE_RULING_OVERLAP
@@ -6009,42 +6063,35 @@ class ArticlePDF:
             self._fraction_inside(rect, paragraph) > 0.5 for paragraph in paragraph_rects
         )
 
-    def _merge_clusters(
-        self, clusters: Iterable[FigureClusterPDF]
-    ) -> list[FigureClusterPDF]:
+    def _merge_clusters(self, bounds: list[Rect]) -> list[Rect]:
         """
         Internal method to merge clusters lying within `FIGURE_GRAPHICS_GAP` of each other.
 
         Parameters
         ----------
-        clusters : Iterable[FigureClusterPDF]
-            Clusters to merge. They are merged in place.
+        bounds : list[Rect]
+            Graphic or cluster bounds, including zero-area paths.
 
         Returns
         -------
-        list[FigureClusterPDF]
-            The clusters left, no two of them within reach of each other.
+        list[Rect]
+            The remaining bounds, no two within reach of each other.
         """
 
-        result = list(clusters)
         merged = True
         while merged:
             merged = False
-            kept: list[FigureClusterPDF] = []
-            for cluster in sorted(result, key=lambda c: (c.reach.y0, c.reach.x0)):
-                for other in kept:
-                    if (
-                        self._gap_between(other.reach, cluster.reach)
-                        <= self.FIGURE_GRAPHICS_GAP
-                    ):
-                        other.reach = self._span(other.reach, cluster.reach)
-                        other.rect.include_rect(cluster.rect)
+            kept: list[Rect] = []
+            for rect in sorted(bounds, key=lambda r: (r.y0, r.x0)):
+                for i, other in enumerate(kept):
+                    if self._gap_between(other, rect) <= self.FIGURE_GRAPHICS_GAP:
+                        kept[i] = self._span(other, rect)
                         merged = True
                         break
                 else:
-                    kept.append(cluster)
-            result = kept
-        return result
+                    kept.append(rect)
+            bounds = kept
+        return bounds
 
     def _get_figure_clusters_from_page(
         self, page_no: int
@@ -6080,9 +6127,8 @@ class ArticlePDF:
             *self.get_table_caption_rects(page_no, copy_rects=False),
         ]
         paragraph_rects = self.get_paragraph_rects(page_no, copy_rects=False)
-        clusters = self._merge_clusters(
-            FigureClusterPDF(reach=copy(rect), rect=copy(rect))
-            for rect in self._get_figure_graphics(page_no, caption_rects, paragraph_rects)
+        bounds = self._merge_clusters(
+            self._get_figure_graphics(page_no, caption_rects, paragraph_rects)
         )
 
         gutter = self._column_gutter_middle(page_no)
@@ -6102,41 +6148,36 @@ class ArticlePDF:
             added = False
             for block, line in labels:
                 rect = line.rect
-                for cluster in clusters:
-                    if cluster.reach.contains(rect):
-                        cluster.rect.include_rect(rect)
+                for i, reach in enumerate(bounds):
+                    if reach.contains(rect):
                         break
                     gap_limit = self.FIGURE_LABEL_GAP
                     # A rotated y-axis title may sit more than 15 pt outside the
                     # tick labels. Allow 1.5 line heights only beside the plot.
-                    if (line.dir[0] == 0 and cluster.reach.y0 <= rect.y0
-                            and rect.y1 <= cluster.reach.y1):
+                    if line.dir[0] == 0 and reach.y0 <= rect.y0 and rect.y1 <= reach.y1:
                         gap_limit = max(gap_limit, 1.5 * rect.width)
-                    if self._gap_between(cluster.reach, rect) > gap_limit:
+                    if self._gap_between(reach, rect) > gap_limit:
                         continue
-                    if self._across_column_gutter(cluster.reach, rect, gutter):
+                    if self._across_column_gutter(reach, rect, gutter):
                         continue
-                    if self._is_body_text(block) and rect.y1 <= cluster.reach.y0:
+                    if self._is_body_text(block) and rect.y1 <= reach.y0:
                         continue
-                    cluster.reach = self._span(cluster.reach, rect)
-                    cluster.rect.include_rect(rect)
+                    bounds[i] = self._span(reach, rect)
                     added = True
                     break
-            clusters = self._merge_clusters(clusters)
+            bounds = self._merge_clusters(bounds)
             if not added:
                 break
 
         result: list[FigureClusterPDF] = []
-        for cluster in clusters:
-            reach = cluster.reach
+        for reach in bounds:
             if max(reach.width, reach.height) < self.MIN_FIGURE_SIDE:
                 continue
             if min(reach.width, reach.height) < self.MAX_HAIRLINE_WIDTH:
                 continue
-            # Rect.include_rect ignores zero-area paths. They still paint
-            # axes and borders, whose outer edges must survive in the crop.
-            cluster.rect = copy(reach)
-            result.append(cluster)
+            # Only the surviving clusters need a separate, mutable crop.
+            # Start it at full reach so it includes zero-area axes and borders.
+            result.append(FigureClusterPDF(reach=reach, rect=copy(reach)))
         return tuple(result)
 
     def _max_caption_distance(self, figure_rect: Rect, caption_rect: Rect) -> float:

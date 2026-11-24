@@ -697,8 +697,8 @@ class FigureClusterPDF:
     """Extent of every member, hairlines included. Distances to other elements
     are measured from it: an axis line joins the tick labels to the plot."""
     rect: Rect
-    """Area accumulated with `Rect.include_rect` during merging, then widened
-    to `reach` when the cluster is finalized so painted axes survive the crop."""
+    """Crop bounds, initialized from the full reach of a finished cluster so
+    painted axes survive. Grows over additional panels during matching."""
 
 
 @dataclass

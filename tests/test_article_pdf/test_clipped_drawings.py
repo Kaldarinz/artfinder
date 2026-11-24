@@ -115,6 +115,34 @@ def test_discarded_rule_cannot_anchor_caption_separator(wide_rule_first: bool) -
         assert article.figures["1"].rect == chart
 
 
+def test_plot_strokes_skip_only_distant_obstacles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep distant strokes without detailed checks, but not a frame or a caption rule."""
+    caption = Rect(30, 180, 120, 190)
+    paragraph = Rect(30, 270, 70, 280)
+    strokes = [Rect(220, y, 225, y + 2) for y in range(30, 130, 4)]
+    strokes.append(Rect(220, 263, 225, 265))  # Just above a paragraph.
+    strokes.append(Rect(220, 174, 225, 176))  # The separator margin is below a caption.
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=400)
+        for stroke in strokes:
+            page.draw_rect(stroke)
+        # The separator lies exactly at the proximity threshold. The frame
+        # starts and ends in clear bands but spans the paragraph between them.
+        y = caption.y1 + ArticlePDF.FIGURE_GRAPHICS_GAP
+        page.draw_line((caption.x0, y), (caption.x1, y), width=0.5)
+        page.draw_rect(Rect(10, 240, 95, 310))
+        data = document.tobytes()
+    with ArticlePDF(data, identifier="plot-strokes") as article:
+        fraction_inside = article._fraction_inside
+
+        def check_nearby(rect: Rect, obstacle: Rect) -> float:
+            assert rect not in strokes, "Distant stroke tested against an obstacle"
+            return fraction_inside(rect, obstacle)
+
+        monkeypatch.setattr(article, "_fraction_inside", check_nearby)
+        assert article._get_figure_graphics(0, [caption], [paragraph]) == strokes
+
+
 def test_an_isolated_hairline_is_not_a_figure_panel() -> None:
     """Preserving plot borders must not promote isolated strokes to panels."""
     with pymupdf.open() as document:

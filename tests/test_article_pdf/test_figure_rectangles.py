@@ -4,7 +4,7 @@ Tests for ArticlePDF figure rectangle extraction.
 
 import json
 import pytest
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from pytest import approx
 from pymupdf import Rect
@@ -147,6 +147,19 @@ class TestFramePieces:
         with ArticlePDF(TEST_PDFS_DIR / FRAMED_FIGURES_PDF) as article:
             yield article
 
+    @pytest.fixture
+    def gap_checks(self, article: ArticlePDF, monkeypatch: pytest.MonkeyPatch) -> Callable[[], int]:
+        gap = article._gap_between
+        checks = 0
+
+        def counted_gap(rect: Rect, other: Rect) -> float:
+            nonlocal checks
+            checks += 1
+            return gap(rect, other)
+
+        monkeypatch.setattr(article, "_gap_between", counted_gap)
+        return lambda: checks
+
     def test_pieces_framing_a_caption(self, article: ArticlePDF) -> None:
         """Every piece of an outline holding a caption is found."""
         assert article._frame_pieces(self.FRAME, [self.CAPTION]) == set(range(8))
@@ -163,7 +176,7 @@ class TestFramePieces:
 
     @pytest.mark.parametrize("horizontal", [False, True], ids=["vertical", "horizontal"])
     def test_distant_hairlines_do_not_need_pairwise_checks(
-        self, article: ArticlePDF, monkeypatch: pytest.MonkeyPatch, horizontal: bool
+        self, article: ArticlePDF, gap_checks: Callable[[], int], horizontal: bool
     ) -> None:
         """Keep a frame with exact-margin corner gaps among unrelated strokes."""
         frame = [
@@ -174,17 +187,25 @@ class TestFramePieces:
             Rect(0, p, 20, p) if horizontal else Rect(p, 0, p, 20)
             for p in range(1000, 20, -10)
         ]
-        checked = 0
-        gap = article._gap_between
-
-        def counted_gap(rect: Rect, other: Rect) -> float:
-            nonlocal checked
-            checked += 1
-            return gap(rect, other)
-
-        monkeypatch.setattr(article, "_gap_between", counted_gap)
         assert article._frame_pieces([*frame, *ticks], [Rect(5, 5, 15, 15)]) == set(range(4))
-        assert checked < len(ticks)
+        assert gap_checks() < len(ticks)
+
+    @pytest.mark.parametrize("offset", [(0, 60), (240, 0)], ids=["below", "beside"])
+    def test_dense_plot_outside_caption_band(
+        self, article: ArticlePDF, gap_checks: Callable[[], int], offset: tuple[int, int]
+    ) -> None:
+        """A dense plot beside or below a genuine frame needs no pairwise checks."""
+        dx, dy = offset
+        # Fit within one axis of the real frame, but completely outside the other.
+        plot = [
+            Rect(80 + dx + x / 10, 695 + dy + y / 10,
+                 81 + dx + x / 10, 696 + dy + y / 10)
+            for x in range(20) for y in range(20)
+        ]
+        assert article._frame_pieces([*plot, *self.FRAME], [self.CAPTION]) == set(
+            range(len(plot), len(plot) + len(self.FRAME))
+        )
+        assert gap_checks() <= len(self.FRAME) * (len(self.FRAME) - 1) // 2
 
     def test_figures_sit_above_their_captions(self, article: ArticlePDF) -> None:
         """No figure is taken for the bottom of its frame, just under its caption."""
