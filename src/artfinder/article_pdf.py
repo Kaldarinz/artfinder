@@ -4413,13 +4413,21 @@ class ArticlePDF:
             # of a justified line split word by word are far apart too.
             row = sorted(
                 (other for other in lines[1:] if same_baseline(line, other)),
-                key=lambda other: other.rect.x0,
+                # At a shared left edge, measure from the full-height text.
+                key=lambda other: (other.rect.x0, -other.rect.height),
             )
-            return any(
-                right.rect.x0 - left.rect.x1
-                > cls.MIN_CELL_GAP * min(left.rect.height, right.rect.height)
-                for left, right in zip(row, row[1:])
-            )
+            if not row:
+                return False
+            edge = row[0].rect
+            for other in row[1:]:
+                rect = other.rect
+                if rect.x0 - edge.x1 > cls.MIN_CELL_GAP * min(edge.height, rect.height):
+                    return True
+                # A subscript nested inside a wider fragment doesn't move
+                # the occupied right edge of the row back to its own end.
+                if rect.x1 > edge.x1 or (rect.x1 == edge.x1 and rect.height > edge.height):
+                    edge = rect
+            return False
 
         lines = block.lines
         for k in range(1, len(lines)):

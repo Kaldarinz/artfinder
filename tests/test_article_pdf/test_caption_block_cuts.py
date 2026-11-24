@@ -70,6 +70,38 @@ def test_caption_spacing_tolerates_small_font_metric_differences() -> None:
     assert kept == block
 
 
+@pytest.mark.parametrize("tail_x, is_cell", [(202, False), (230, True)])
+def test_cell_gap_ignores_nested_script(tail_x: int, is_cell: bool) -> None:
+    """Measure blank space from the enclosing text, not an inset subscript."""
+    opening = _line("Fig. 1. Spectrum", (100, 80, 200, 90))
+    block = _block([
+        opening,
+        _line("Intensity of E", (100, 100, 200, 110)),
+        _line("2", (175, 106, 180, 112)),
+        _line("mode", (tail_x, 100, tail_x + 20, 110)),
+    ])
+
+    kept, cut = ArticlePDF._cut_at_table_row(block)
+
+    assert cut == is_cell
+    assert kept.lines == ([opening] if is_cell else block.lines)
+
+
+@pytest.mark.parametrize("script_first", [True, False])
+@pytest.mark.parametrize("neighbor_x", [65, 125], ids=["gap-before", "gap-after"])
+def test_shared_edge_uses_full_height_text(script_first: bool, neighbor_x: int) -> None:
+    """A script sharing a text edge must not shrink the allowed gap on either side."""
+    opening = _line("Figure 1. Caption", (100, 80, 200, 90))
+    script = _line("2", (100, 104, 110, 110))
+    base = _line("E", (100, 100, 110, 110))
+    neighbor = _line("mode", (neighbor_x, 100, neighbor_x + 20, 110))
+    fragments = [script, base] if script_first else [base, script]
+    row = [neighbor, *fragments] if neighbor_x < 100 else [*fragments, neighbor]
+    block = _block([opening, *row])
+
+    assert ArticlePDF._cut_at_table_row(block) == (block, False)
+
+
 @pytest.mark.parametrize("kind", ["Figure", "Table"])
 @pytest.mark.parametrize("cut_at", ["blank_line", "table_row"])
 def test_internal_cut_does_not_skip_next_caption(
