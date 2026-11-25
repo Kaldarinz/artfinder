@@ -60,6 +60,16 @@ def test_full_legend_after_two_markers(tmp_path: Path) -> None:
         assert replacement in article.get_figure_rects(3)
 
 
+@pytest.mark.parametrize("scope", ["page-and-label", "label", "clip"])
+def test_scoped_lookup_does_not_assemble_another_marker_on_same_page(scope: str) -> None:
+    with ArticlePDF(PAPER.with_name("10.3390_ijms25136817.pdf")) as article:
+        if scope == "clip":
+            assert list(article.get_figures(4, clip=Rect(166, 85, 425, 293))) == ["2"]
+        else:
+            assert article.get_figure_images("2", page_index=4 if scope == "page-and-label" else None)
+        assert 5 not in article._figure_matches_cache and 6 not in article._figure_matches_cache
+
+
 def test_split_panel_before_a_continuation_marker(tmp_path: Path) -> None:
     """The first panel belongs to the later full legend even for a cold physical lookup."""
     crops = [Rect(80, y, 240, y + 65) for y in (220, 90, 90)]

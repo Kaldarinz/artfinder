@@ -436,12 +436,12 @@ class ArticlePDF:
         self._marker_anchors: dict[tuple[int, str], int | None] = {}
         self._linked_markers: dict[tuple[int, str], tuple[int, Rect] | None] = {}
         # Compare tuple identities without walking unchanged published runs.
-        self._published_parts: list[tuple[FigurePDF, _Parts, _Parts]] = []
+        self._published_parts: dict[int, tuple[FigurePDF, _Parts, _Parts]] = {}
         # Continued label -> (original caption page, crop on this page).
         self._continued_parts: dict[int, dict[str, tuple[int, Rect]]] = KeyedDict(
             self._continued_parts_on_page
         )
-        self._figures_cache: dict[int, tuple[FigurePDF, ...]] = KeyedDict(self._figures_with_parts)
+        self._figures_cache: dict[int, tuple[FigurePDF, ...]] = KeyedDict(self._page_figures)
         """Figures keyed by page number."""
         self._tables_cache: dict[int, tuple[TablePDF, ...]] = KeyedDict(
             self._get_tables_from_page
@@ -1406,7 +1406,7 @@ class ArticlePDF:
         """Route caller-replaced part tuples, including newly added parts, once per lookup."""
         removed: set[tuple[int, int]] = set()
         replacements: dict[int, list[Rect]] = {}
-        for figure, before, after in self._published_parts:
+        for figure, before, after in self._published_parts.values():
             for parts, original in ((figure.preceding_parts, before), (figure.following_parts, after)):
                 if parts is not original:
                     removed.update((n, id(rect)) for n, rect in original)
@@ -1418,7 +1418,7 @@ class ArticlePDF:
         """Yield local crops and parts on this page without publishing unrelated figures."""
         figures = self._figures_cache.get(page_no)
         if figures is None:
-            figures = self._primary_figures_on_page(page_no)
+            figures = self._page_figures(page_no, publish=False)
         yield from (f.rect for f in figures)
         for _, crop in self._continued_parts[page_no].values():
             if (page_no, id(crop)) not in overrides.removed:
@@ -1483,14 +1483,17 @@ class ArticlePDF:
         dict[str, tuple[int, FigurePDF]]
             Physical page index and figure by label. The last duplicate wins.
         """
-        figures = self._located_items(
-            self._figures_cache, self._figure_label_to_page_ind, page_no, clip
-        )
+        def selected(n: int) -> tuple[FigurePDF, ...]:
+            if figure_label is None and clip is None:
+                return self._figures_cache[n]
+            return self._page_figures(n, figure_label, clip=clip)
+
+        figures = self._located_items(selected, self._figure_label_to_page_ind, page_no, None)
         return figures if figure_label is None else {figure_label: figures[figure_label]}
 
     def _located_items(
         self,
-        cache: dict[int, tuple[_Captioned, ...]],
+        get_items: Callable[[int], tuple[_Captioned, ...]],
         page_by_label: dict[str, int],
         page_no: Page | int | None,
         clip: Rect | None,
@@ -1499,8 +1502,8 @@ class ArticlePDF:
 
         Parameters
         ----------
-        cache : dict[int, tuple[_Captioned, ...]]
-            Figure or table cache keyed by physical page.
+        get_items : callable
+            Select figure or table candidates for one physical page.
         page_by_label : dict[str, int]
             Page index to update for the selected labels.
         page_no : Page | int | None
@@ -1518,7 +1521,7 @@ class ArticlePDF:
         pages = range(self.file.page_count) if page_no is None else (page_no,)
         result: dict[str, tuple[int, _Captioned]] = {}
         for page in pages:
-            for item in cache[page]:
+            for item in get_items(page):
                 if clip is not None and not clip.contains(item.rect):
                     continue
                 label = item.caption.label
@@ -1615,7 +1618,7 @@ class ArticlePDF:
         """
 
         tables = self._located_items(
-            self._tables_cache, self._table_label_to_page_ind, page_no, clip
+            self._tables_cache.__getitem__, self._table_label_to_page_ind, page_no, clip
         )
         return {
             label: deepcopy(table) if copy_tables else table
@@ -6789,15 +6792,6 @@ class ArticlePDF:
             self._linked_markers[n, label] = (owner, copy(rect)) if rect is not None else None
         return self._linked_markers[page_no, label]
 
-    def _primary_figures_on_page(self, page_no: int) -> tuple[FigurePDF, ...]:
-        """Exclude confirmed continuation markers, but not captions carried from another page."""
-        figures = self._local_figures_cache[page_no]
-        continued = self._continued_parts[page_no]
-        if not continued:
-            return figures
-        hidden = {id(c) for c in self._figure_captions_cache[page_no] if c.label in continued}
-        return tuple(f for f in figures if id(f.caption) not in hidden)
-
     def _marker_crops(self, pages: range, owner: int, label: str) -> Iterator[tuple[int, Rect]]:
         """Yield consecutive crops belonging to this figure, starting nearest the owner."""
         for n in pages:
@@ -6821,24 +6815,42 @@ class ArticlePDF:
             return split[1]
         return None
 
-    def _figures_with_parts(self, page_no: int) -> tuple[FigurePDF, ...]:
-        """Keep multipart figures on the primary page, with their original caption."""
-        figures = self._primary_figures_on_page(page_no)
-        local = {id(c) for c in self._figure_captions_cache[page_no]}
+    def _page_figures(
+        self, page_no: int, figure_label: str | None = None, *, clip: Rect | None = None,
+        publish: bool = True,
+    ) -> tuple[FigurePDF, ...]:
+        """Resolve only selected figures; physical marks need no assembly of unpublished parts."""
+        captions = self._figure_captions_cache[page_no]
+        if (figure_label is not None and page_no not in self._local_figures_cache
+                and not any(c.label == figure_label for c in chain(
+                    captions, self._figure_captions_cache.get(page_no + 1, ())
+                ))):
+            return ()  # No local or carried caption; no need to match graphics here.
+        local = {id(c) for c in captions}
         result = []
-        for figure in figures:
-            if id(figure.caption) not in local:  # Caption carried to the next page.
-                result.append(figure)
-                continue
+        for raw in self._local_figures_cache[page_no]:
+            published = self._published_parts.get(id(raw))
+            figure = published[0] if published else raw
             label = figure.caption.label
-            before = tuple(self._marker_crops(range(page_no - 1, -1, -1), page_no, label))[::-1]
-            if (split := self._split_crop(page_no, figure.caption)) is not None:
-                before += ((page_no - 1, split),)
-            after = tuple(self._marker_crops(range(page_no + 1, self.file.page_count), page_no, label))
-            if before or after:
-                figure = replace(figure, preceding_parts=before, following_parts=after)
+            if ((figure_label is not None and label != figure_label)
+                    or (clip is not None and not clip.contains(figure.rect))):
+                continue
+            if published is None:
+                if id(figure.caption) in local:  # Not a caption carried to the next page.
+                    hidden = (label in self._continued_parts[page_no] if figure_label is None and clip is None
+                              else self._marker_part(page_no, label) is not None)
+                    if hidden:
+                        continue
+                    if publish:
+                        before = tuple(self._marker_crops(range(page_no - 1, -1, -1), page_no, label))[::-1]
+                        if (split := self._split_crop(page_no, figure.caption)) is not None:
+                            before += ((page_no - 1, split),)
+                        after = tuple(self._marker_crops(range(page_no + 1, self.file.page_count), page_no, label))
+                        if before or after:
+                            figure = replace(figure, preceding_parts=before, following_parts=after)
+                if publish:
+                    self._published_parts[id(raw)] = figure, figure.preceding_parts, figure.following_parts
             result.append(figure)
-        self._published_parts.extend((f, f.preceding_parts, f.following_parts) for f in result)
         return tuple(result)
 
     def _get_figures_from_page(
