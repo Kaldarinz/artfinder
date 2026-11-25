@@ -49,7 +49,9 @@ else:
     from pymupdf import Page
 
 from artfinder._raster_captions import read_raster_caption
-from artfinder._split_figures import PanelMark, continues_panel_sequence
+from artfinder._split_figures import (
+    PanelMark, aligned_panel_columns, continues_panel_sequence, ordered_panel_row, raster_row_size,
+)
 from artfinder.dataclasses import (
     CaptionFont,
     DocumentElementsPDF,
@@ -428,7 +430,10 @@ class ArticlePDF:
             self._get_figures_from_page
         )
         self._panel_marks: dict[int, tuple[PanelMark, ...]] = KeyedDict(self._panel_marks_on_page)
-        # Anchor page -> local caption index and the extra crop on the page before.
+        # Physical page lookups may discover any split; logical lookups only
+        # need the native winner or one caption's raster evidence.
+        self._native_splits: dict[int, tuple[int, Rect] | None] = KeyedDict(self._split_from_native_marks)
+        self._raster_splits: dict[tuple[int, int], Rect | None] = KeyedDict(self._split_raster_row)
         self._split_figures: dict[int, tuple[int, Rect] | None] = KeyedDict(self._split_figure)
         # Only pages involved in explicit continuations need label indices.
         self._caption_indices: dict[int, dict[str, int]] = KeyedDict(self._caption_indices_on_page)
@@ -2476,22 +2481,24 @@ class ArticlePDF:
 
         region = Rect(rect) * self._page(page_index).derotation_matrix
         region.normalize()
-        for drawing in self._drawings_cache[page_index]:
-            bounds = drawing.visible_rect
-            if (
-                bounds.x0 <= region.x1
-                and bounds.x1 >= region.x0
-                and bounds.y0 <= region.y1
-                and bounds.y1 >= region.y0
-                and self._is_visible_drawing(drawing)
-            ):
-                return self.VECTOR_FIGURE_DPI
+        if self._has_visible_drawing(page_index, region):
+            return self.VECTOR_FIGURE_DPI
         raster_dpi = self._raster_dpi(
             image
             for image in self._images_cache[page_index]
             if image.rect.intersects(region)
         )
         return self.VECTOR_FIGURE_DPI if raster_dpi is None else raster_dpi
+
+    def _has_visible_drawing(self, page_no: int, region: Rect) -> bool:
+        """Include visible clipped paths and zero-area axes touching an unrotated region."""
+        for drawing in self._drawings_cache[page_no]:
+            bounds = drawing.visible_rect
+            if (bounds.x0 <= region.x1 and bounds.x1 >= region.x0
+                    and bounds.y0 <= region.y1 and bounds.y1 >= region.y0
+                    and self._is_visible_drawing(drawing)):
+                return True
+        return False
 
     def _raster_dpi(self, images: Iterable[ImageInfoPDF]) -> int | None:
         """
@@ -6637,56 +6644,106 @@ class ArticlePDF:
         tuple[int, Rect] | None
             Local caption index and preceding page crop, if ownership is unambiguous.
         """
-        prev = page_no - 1
-        if prev < 0 or not self._figure_captions_cache[page_no]:
-            return None
+        for idx in range(len(self._figure_captions_cache[page_no])):
+            crop = self._split_crop(page_no, idx)
+            if crop is not None:
+                return idx, crop
+        return None
+
+    def _split_from_native_marks(self, page_no: int) -> tuple[int, Rect] | None:
+        """Prefer readable panel letters over a split inferred from raster geometry."""
         marks = self._panel_marks[page_no]
         if not any(letter != "a" for letter, _ in marks):
             return None
-        previous_marks = self._panel_marks[prev]
+        previous_marks = self._panel_marks[page_no - 1]
         if not any(letter == "a" for letter, _ in previous_marks):
             return None
-        candidates = []
+        return self._split_from_marks(page_no, previous_marks, marks)
+
+    @classmethod
+    def _above_split_caption(cls, rect: Rect, caption: FigureCaptionPDF) -> bool:
+        """Only an above-caption crop can be the final row at a page break."""
+        return rect.y1 <= caption.rect.y0 + cls.MARGIN
+
+    def _split_raster_row(self, key: tuple[int, int]) -> Rect | None:
+        """Check just the selected legend for two equal rows of raster panels."""
+        page_no, idx = key
+        caption = self._figure_captions_cache[page_no][idx]
+        columns = raster_row_size(caption.text)
+        # The row and boundary tests below use unrotated page coordinates.
+        if not columns or self._page(page_no).rotation or len(self._images_cache[page_no]) < columns:
+            return None
+        rect = self._figure_matches_cache[page_no].get(idx)
+        if rect is None or not self._above_split_caption(rect, caption):
+            return None
+        after = self._raster_row_panels(page_no, rect, columns)
+        if not after or self._page(page_no - 1).rotation or len(self._images_cache[page_no - 1]) < columns:
+            return None
+        tail = self._unclaimed_split_tail(page_no, rect)
+        if tail is None:
+            return None
+        _, crop = tail
+        before = self._raster_row_panels(page_no - 1, crop, columns)
+        return crop if aligned_panel_columns(before, after, tolerance=2 * self.MARGIN) else None
+
+    def _raster_row_panels(self, page_no: int, crop: Rect, count: int) -> list[Rect]:
+        """Return the individual images only if they account for the entire crop."""
+        images = [im.rect for im in self._images_cache[page_no] if crop.intersects(im.rect)]
+        if len(images) != count:
+            return []
+        row = ordered_panel_row(images, tolerance=2 * self.MARGIN)
+        if not row:
+            return []
+        bounds = Rect()
+        for image in row:
+            bounds.include_rect(image)
+        if (bounds != crop or any(crop.intersects(b.rect) for b in self._text_cache[page_no])
+                or self._has_visible_drawing(page_no, crop)):
+            return []
+        return row
+
+    def _split_from_marks(
+        self, page_no: int, previous_marks: Sequence[PanelMark], marks: Sequence[PanelMark],
+    ) -> tuple[int, Rect] | None:
+        """Test an adjacent boundary using one panel-letter style throughout."""
         for idx, rect in self._figure_matches_cache[page_no].items():
-            if rect.y1 > self._figure_captions_cache[page_no][idx].rect.y0 + self.MARGIN:
+            if not self._above_split_caption(rect, self._figure_captions_cache[page_no][idx]):
                 continue
             inside = [(letter, box) for letter, box in marks if rect.contains(box)]
-            if inside and not any(letter == "a" for letter, _ in inside):
-                candidates.append((idx, rect, inside))
-        if not candidates:
-            return None
+            if not inside or any(letter == "a" for letter, _ in inside):
+                continue
+            tail = self._unclaimed_split_tail(page_no, rect)
+            if tail is None:
+                continue
+            trailing, crop = tail
+            groups = [[mark for mark in previous_marks if cluster.contains(mark[1])]
+                      for cluster in trailing]
+            if all(groups) and continues_panel_sequence([m for group in groups for m in group], inside):
+                return idx, crop
+        return None
 
-        # Everything above the caption-page crop must be running matter. This
-        # rules out side-by-side contenders as well as a separate figure above.
-        barriers = self._split_barriers(page_no)
-        leaders = [(idx, rect, inside) for idx, rect, inside in candidates
-                   if not any(b != rect and b.y0 < rect.y1 for b in barriers)
-                   and not any(c.rect.y0 < rect.y1 and not rect.contains(c.rect)
-                               for c in self._figure_clusters_cache[page_no])]
-        if len(leaders) != 1:
-            return None
-        idx, rect, after = leaders[0]
-        if self._has_outside_panel_text(page_no, [rect], top=-inf, bottom=rect.y1):
+    def _unclaimed_split_tail(self, page_no: int, rect: Rect) -> tuple[list[Rect], Rect] | None:
+        """Find trailing unclaimed clusters opposite a unique, unobstructed leading crop."""
+        prev = page_no - 1
+        if (sum(r == rect for r in self._figure_matches_cache[page_no].values()) != 1
+                or any(b != rect and b.y0 < rect.y1 for b in self._split_barriers(page_no))
+                or any(c.rect.y0 < rect.y1 and not rect.contains(c.rect)
+                       for c in self._figure_clusters_cache[page_no])
+                or self._has_outside_panel_text(page_no, [rect], top=-inf, bottom=rect.y1)):
             return None
 
         boundary = max((r.y1 for r in self._split_barriers(prev)), default=-inf)
         trailing = [c.rect for c in self._figure_clusters_cache[prev] if c.rect.y0 >= boundary]
         if not trailing:
             return None
-        before: list[PanelMark] = []
         crop = Rect()
         for cluster in trailing:
-            labels = [mark for mark in previous_marks if cluster.contains(mark[1])]
-            if not labels:
-                return None
-            before.extend(labels)
             crop.include_rect(cluster)
-        if (not continues_panel_sequence(before, after)
-                or self._has_outside_panel_text(prev, trailing, top=crop.y0, bottom=inf)
+        if (self._has_outside_panel_text(prev, trailing, top=crop.y0, bottom=inf)
                 or any(c.rect.y0 < boundary and c.rect.intersects(crop)
                        for c in self._figure_clusters_cache[prev])):
             return None
-        return idx, crop
+        return trailing, crop
 
     def _has_outside_panel_text(
         self, page_no: int, parts: list[Rect], *, top: float, bottom: float
@@ -6800,20 +6857,21 @@ class ArticlePDF:
                 break
             # A marker can itself caption a panel sequence split at the
             # previous page break. Keep both in the direction of this walk.
-            caption = self._figure_captions_cache[n][self._caption_indices[n][label]]
-            split = self._split_crop(n, caption)
+            split = self._split_crop(n, self._caption_indices[n][label])
             if split is not None and n > owner:
                 yield n - 1, split
             yield n, part[1]
             if split is not None and n < owner:
                 yield n - 1, split
 
-    def _split_crop(self, page_no: int, caption: FigureCaptionPDF) -> Rect | None:
-        """Return the inferred crop on the preceding page for this local caption."""
-        split = self._split_figures[page_no]
-        if split is not None and self._figure_captions_cache[page_no][split[0]] is caption:
-            return split[1]
-        return None
+    def _split_crop(self, page_no: int, idx: int) -> Rect | None:
+        """Resolve the page-wide native winner before probing one caption's raster split."""
+        if page_no == 0:
+            return None
+        native = self._native_splits[page_no]
+        if native is not None:
+            return native[1] if native[0] == idx else None
+        return self._raster_splits[page_no, idx]
 
     def _page_figures(
         self, page_no: int, figure_label: str | None = None, *, clip: Rect | None = None,
@@ -6826,7 +6884,7 @@ class ArticlePDF:
                     captions, self._figure_captions_cache.get(page_no + 1, ())
                 ))):
             return ()  # No local or carried caption; no need to match graphics here.
-        local = {id(c) for c in captions}
+        local = {id(c): i for i, c in enumerate(captions)}
         result = []
         for raw in self._local_figures_cache[page_no]:
             published = self._published_parts.get(id(raw))
@@ -6843,7 +6901,7 @@ class ArticlePDF:
                         continue
                     if publish:
                         before = tuple(self._marker_crops(range(page_no - 1, -1, -1), page_no, label))[::-1]
-                        if (split := self._split_crop(page_no, figure.caption)) is not None:
+                        if (split := self._split_crop(page_no, local[id(figure.caption)])) is not None:
                             before += ((page_no - 1, split),)
                         after = tuple(self._marker_crops(range(page_no + 1, self.file.page_count), page_no, label))
                         if before or after:

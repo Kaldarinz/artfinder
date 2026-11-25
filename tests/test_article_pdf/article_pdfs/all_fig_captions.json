@@ -6,6 +6,13 @@
         "4": "Galvanostatic charge and discharge curves of GP alone (black line), Pt (red line), Pd (blue line), Pt 80 Pd 20 (magenta line), and Cu(OH 2 (olive line): (a) drop casting by water suspension; (b) drop casting by suspension in water 0.25% wt. Naﬁon. Conditions: KOH 1 M; current ± 100 µ A. The speciﬁc capacity was calculated with respect to the mass of 1 cm 2 of GP.",
         "5": "Electrochemical Impedance Spectroscopy characterization of Pt (square red data), Pd (square blue data), Pt 80 Pd 20 (square magenta data), Cu(OH) 2 (square olive data), Pt-Nafion (circle red data), Pd -Nafion (circle blue data), Pt 80 Pd 20 -Nafion (circle magenta data), and Cu(OH) 2 -Nafion (circle olive data) NPs: (a) Nyquist plot of the imaginary impedance as function of the real impedance. The inset shows the enlarged region of the spectrum of low impedance; (b) modulus of impedance as function of frequency; (c) corresponding phase spectra; (d) impedance modulus |Z| (black bars) and phase of Z (blue bars) measured at frequency of 1 Hz. Condition: KOH 1 M; current density: 250 µ A cm − 2 rms."
     },
+    "10.3390_nano7010006_si.pdf": {
+        "S1": "C, O, Cu and N surface atomic percentages as a function of CS loading. Data about pure CS are also reported, for comparison.",
+        "S2": "O1s high-resolution regions of freshly-prepared CuNPs-CS nanocomposites synthetized at CS concentrations of: (a) 0.01 g/L; (b) 0.1 g/L; (c) 1 g/L; (d) 3 g/L.",
+        "S3": "Comparison between FTIR spectra relevant to pristine (black line) and freeze-dried (red line) chitosan samples.",
+        "S4": "Nanoparticle ζ-potential values as a function of CS concentration.",
+        "S5": "Schematic representation of the laser ablation synthesis in solution (LASiS) experimental setup. CPA = chirped pulse amplification; AFS = Active Fiber Systems; QWP = quarterwave-plate."
+    },
     "10.3390_mi17080971.pdf": {
         "1": "The experimental setup.",
         "2": "(a) DLS Z-average data. (b) Polydispersity index data. (c) Zeta potential data.",
