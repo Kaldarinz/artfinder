@@ -95,8 +95,12 @@ def _panel_pdf(case: str, *, rotate_first: bool = False) -> bytes:
                 if case == "mixed":
                     page.insert_image(Rect(x + 20, y + 20, x + 30, y + 30),
                                       stream=b"P6\n1 1\n255\n\xff\0\0")
-            letter = {"restart": "a", "missing-letter": "c"}.get(case, "b") if i else "a"
+            letter = {"restart": "a", "restart-with-units": "a", "missing-letter": "c"}.get(case, "b") if i else "a"
+            if case == "restart-with-units":
+                page.insert_text((160, y + 45), "B" if i else "A")
             page.insert_text((x + 5, y + 18), f"({letter})")
+            if not i and case == "axis-unit":
+                page.insert_text((160, 265), "V")
             if i or case == "already-claimed":
                 page.insert_text((72, y + 88), f"Figure {i + 1}. Panel data.")
             if (not i and case == "text-after") or (i and case == "text-before"):
@@ -108,11 +112,16 @@ def _panel_pdf(case: str, *, rotate_first: bool = False) -> bytes:
         return bytes(doc.tobytes())
 
 
-@pytest.mark.parametrize("case", ["restart", "missing-letter", "already-claimed", "text-after",
+@pytest.mark.parametrize("case", ["restart", "restart-with-units", "missing-letter", "already-claimed", "text-after",
                                   "text-before", "unlabelled-plot", "misaligned"])
 def test_ambiguous_panel_sequences_are_not_joined(case: str) -> None:
     with ArticlePDF(_panel_pdf(case), identifier="panels") as article:
         assert article.figures["2"].preceding_parts == ()
+
+
+def test_axis_unit_does_not_interrupt_parenthesized_panel_sequence() -> None:
+    with ArticlePDF(_panel_pdf("axis-unit"), identifier="panels") as article:
+        assert article.figures["2"].preceding_parts == ((0, Rect(80, 220, 240, 285)),)
 
 
 def test_component_getters_visit_all_parts_in_page_order() -> None:

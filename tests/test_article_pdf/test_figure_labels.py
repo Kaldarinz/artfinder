@@ -10,7 +10,7 @@ import pytest
 from pathlib import Path
 from pymupdf import Rect
 from artfinder.article_pdf import ArticlePDF
-from artfinder.dataclasses import TextLinePDF
+from artfinder.dataclasses import TextBlockPDF, TextLinePDF
 
 
 # Get the test PDFs directory
@@ -49,6 +49,31 @@ def _numbered_line(page_no: int) -> TextLinePDF:
     return TextLinePDF(
         rect=Rect(55.0, 100.0, 70.0, 113.0), wmode=0, dir=(1.0, 0.0), spans=[]
     )
+
+
+def test_label_only_caption_does_not_consume_distant_text() -> None:
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.draw_rect(Rect(80, 100, 240, 200), fill=(0, 0, 1))
+        page.insert_text((140, 220), "Figure S1.")
+        page.insert_text((80, 330), "An unrelated paragraph.")
+        with ArticlePDF(doc.tobytes(), identifier="label-only") as article:
+            assert article.figure_captions == {"S1": ""}
+            assert article.figures["S1"].rect == Rect(80, 100, 240, 200)
+
+
+@pytest.mark.parametrize("indent", [130, 160], ids=["space", "tab"])
+def test_label_separated_from_legend_on_same_row(indent: int) -> None:
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((80, 200), "Figure 1.", fontsize=10, fontname="hebo")
+        page.insert_text((indent, 200), "Measured spectrum.", fontsize=10)
+        page.insert_text((indent, 212), "Second line.", fontsize=10)
+        with ArticlePDF(doc.tobytes(), identifier="label-gap") as article:
+            article._text_cache[0] = tuple(TextBlockPDF(l.rect, [l]) for b in article._text_cache[0]
+                                           for l in b.lines)
+            caption, = article._figure_captions_cache[0]
+            assert caption.text == "Measured spectrum. Second line." and caption.lines_no == 2
 
 
 @pytest.mark.parametrize(

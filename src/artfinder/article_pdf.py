@@ -432,7 +432,7 @@ class ArticlePDF:
         self._local_figures_cache: dict[int, tuple[FigurePDF, ...]] = KeyedDict(
             self._get_figures_from_page
         )
-        self._panel_marks: dict[int, tuple[PanelMark, ...]] = KeyedDict(self._panel_marks_on_page)
+        self._panel_marks: dict[int, tuple[list[PanelMark], list[PanelMark]]] = KeyedDict(self._panel_marks_on_page)
         # Physical page lookups may discover any split; logical lookups only
         # need the native winner or one caption's raster evidence.
         self._native_splits: dict[int, tuple[int, Rect] | None] = KeyedDict(self._split_from_native_marks)
@@ -440,7 +440,7 @@ class ArticlePDF:
         self._split_figures: dict[int, tuple[int, Rect] | None] = KeyedDict(self._split_figure)
         # Only pages involved in explicit continuations need label indices.
         self._caption_indices: dict[int, dict[str, int]] = KeyedDict(self._caption_indices_on_page)
-        self._marker_labels: dict[int, tuple[str, ...]] = KeyedDict(self._marker_labels_on_page)
+        self._marker_labels: dict[int, dict[str, None]] = KeyedDict(self._marker_labels_on_page)
         self._marker_anchors: dict[tuple[int, str], int | None] = {}
         self._linked_markers: dict[tuple[int, str], tuple[int, Rect] | None] = {}
         # Compare tuple identities without walking unchanged published runs.
@@ -4239,7 +4239,20 @@ class ArticlePDF:
             Normalized line text (see `_normalize_caption_whitespace`).
         """
 
-        raw = " ".join(span.text for span in line.spans)
+        pieces: list[str] = []
+        for i, span in enumerate(line.spans):
+            if i:
+                prev = line.spans[i - 1]
+                # A font change between two prose runs can fall inside a
+                # word. Don't infer word spacing around isolated math glyphs.
+                if not (prev.text[-1:].islower() and span.text[:1].islower()
+                        and prev.font != span.font and prev.size == span.size
+                        and prev.origin[1] == span.origin[1]
+                        and abs(prev.rect.x1 - span.rect.x0) <= 0.25
+                        and " " in prev.text.strip() and " " in span.text.strip()):
+                    pieces.append(" ")
+            pieces.append(span.text)
+        raw = "".join(pieces)
         text = cls._normalize_caption_whitespace(raw)
         ends_with_soft_hyphen = text.endswith("\xad")
         text = text.replace("\xad", "").rstrip()
@@ -4562,7 +4575,7 @@ class ArticlePDF:
         return core
 
     @staticmethod
-    def _continues_line(row: Rect, end: float, line: Rect) -> bool:
+    def _continues_line(row: Rect, end: float, line: Rect, *, max_gap: float = 1.0) -> bool:
         """
         Internal method to tell whether a line continues a line of text.
 
@@ -4578,6 +4591,8 @@ class ArticlePDF:
             Right edge of the text so far on that row.
         line : Rect
             Rectangle of the candidate continuation.
+        max_gap : float
+            Horizontal space allowed after the previous fragment.
 
         Returns
         -------
@@ -4589,7 +4604,7 @@ class ArticlePDF:
         same_row = min(line.y1, row.y1) - max(line.y0, row.y0) > 0.5 * min(
             line.height, row.height
         )
-        return same_row and line.x0 <= end + 1 and line.x1 > end
+        return same_row and line.x0 <= end + max_gap and line.x1 > end
 
     @classmethod
     def _cut_at_paragraph_break(cls, block: TextBlockPDF) -> tuple[TextBlockPDF, bool]:
@@ -4967,6 +4982,22 @@ class ArticlePDF:
                 c for c in captions[page] if c.rect.y0 < top or not repeats(c)
             )
 
+    def _hanging_legend_start(
+        self, page_no: int, label: Rect, first: TextLinePDF, following: TextLinePDF | None,
+    ) -> bool:
+        """Confirm a tab after a label by the legend's second row at the same indent."""
+        if following is None or not self._continues_line(label, label.x1, first.rect, max_gap=4 * label.height):
+            return False
+        gap = following.rect.y1 - first.rect.y1
+        if (abs(following.rect.x0 - first.rect.x0) > self.MARGIN
+                or not 0.5 * first.rect.height <= gap <= self.MAX_SINGLE_SPACING * first.rect.height
+                or self.CAPTION_PATTERN.match(first.text.strip()) or self.TABLE_CAPTION_PATTERN.match(first.text.strip())):
+            return False
+        if self.columns_number == 1:
+            return True
+        gutter = self._column_gutter_middle(page_no)
+        return gutter is not None and not self._across_column_gutter(label, first.rect, gutter)
+
     def _inline_symbol_row(
         self, page_no: int, first: TextBlockPDF, second: TextBlockPDF, previous: Rect,
         pitch: float,
@@ -5088,16 +5119,10 @@ class ArticlePDF:
                     # 3. Block contains some lines of the capture, but not all of them.
                     # Cases 2 and 3 can occur simultaneously.
 
-                    # If only pattern was found, include the next block
+                    # A printed label can be the entire caption. Extend it
+                    # only if the usual caption continuation checks succeed.
                     pattern_text = match.group(0)
-                    if text == pattern_text and not (
-                        i + 1 < num_blocks and isinstance(text_blocks[i + 1], _SeparatedCaption)
-                    ):
-                        i += 1
-                        if i == num_blocks:
-                            warn("Figure caption not fully recognized")
-                            break
-                        block = block + text_blocks[i]
+                    label_line = block.lines[-1] if text == pattern_text else None
 
                     block, cut = self._cut_at_table_row(block)
                     if not cut:
@@ -5132,12 +5157,16 @@ class ArticlePDF:
                         if isinstance(next_block, _SeparatedCaption):
                             i -= 1  # The outer loop must visit the confirmed opening.
                             break
-                        if caption_pitch is not None and caption_pitch > 0 and i + 1 < num_blocks:
+                        if i + 1 < num_blocks:
+                            # On the second row the caption has no measured pitch yet.
+                            pitch = caption_pitch or min(font_pitch or last_rect.height,
+                                                         self.MAX_SINGLE_SPACING * last_rect.height)
                             symbol_row = self._inline_symbol_row(
-                                page.number, next_block, text_blocks[i + 1], last_rect, caption_pitch
+                                page.number, next_block, text_blocks[i + 1], last_rect, pitch
                             )
                             if symbol_row is not None:
                                 block = block + symbol_row
+                                caption_pitch = pitch
                                 # Keep the glyph in the crop but measure subsequent
                                 # leading from the native text, not the taller glyph.
                                 last_rect = next_block.rect | text_blocks[i + 1].rect
@@ -5163,11 +5192,23 @@ class ArticlePDF:
                             # added as a line of its own, which would break the
                             # caption's text and its line count at the tail.
                             line_so_far = block.lines[-1]
-                            if self._continues_line(
-                                last_rect, line_so_far.rect.x1, next_line.rect
-                            ):
+                            max_gap = last_rect.height if line_so_far is label_line else 1.0
+                            gap_x = next_line.rect.x0 - line_so_far.rect.x1
+                            continues = self._continues_line(last_rect, line_so_far.rect.x1, next_line.rect,
+                                                            max_gap=max_gap)
+                            if line_so_far is label_line and max_gap < gap_x <= 4 * max_gap:
+                                following = next_block.lines[j + 1:j + 2]
+                                if not following and i + 1 < num_blocks:
+                                    following = text_blocks[i + 1].lines[:1]
+                                continues = self._hanging_legend_start(
+                                    page.number, last_rect, next_line, following[0] if following else None
+                                )
+                            if continues:
                                 line_rect = Rect(line_so_far.rect)
                                 line_rect.include_rect(next_line.rect)
+                                # A hanging indent can start under the joined text
+                                # rather than under its label; keep the baseline.
+                                last_rect = Rect(line_rect.x0, last_rect.y0, line_rect.x1, last_rect.y1)
                                 block_rect = Rect(block.rect)
                                 block_rect.include_rect(next_line.rect)
                                 block = TextBlockPDF(
@@ -6671,13 +6712,17 @@ class ArticlePDF:
 
         return {index: figure.rect for index, figure in figures.items()}
 
-    def _panel_marks_on_page(self, page_no: int) -> tuple[PanelMark, ...]:
-        """Read standalone parenthesized panel letters; never infer them from prose."""
-        return tuple(
-            (match[1].lower(), line.rect)
-            for block in self._text_cache[page_no] for line in block.lines
-            if (match := re.fullmatch(r"\(([A-Za-z])\)", line.text.strip())) and line.rotation == 0
-        )
+    def _panel_marks_on_page(self, page_no: int) -> tuple[list[PanelMark], list[PanelMark]]:
+        """Separate explicit panel letters from bare letters (which can also be axis units)."""
+        parenthesized: list[PanelMark] = []
+        bare: list[PanelMark] = []
+        for block in self._text_cache[page_no]:
+            for line in block.lines:
+                text = line.text.strip()
+                if re.fullmatch(r"\([A-Za-z]\)|[A-Za-z]", text) and line.rotation == 0:
+                    marks = bare if len(text) == 1 else parenthesized
+                    marks.append((text.strip("()").lower(), line.rect))
+        return parenthesized, bare
 
     def _split_barriers(self, page_no: int) -> list[Rect]:
         """Collect assigned content which a cross-page figure cannot cross or claim."""
@@ -6708,13 +6753,22 @@ class ArticlePDF:
 
     def _split_from_native_marks(self, page_no: int) -> tuple[int, Rect] | None:
         """Prefer readable panel letters over a split inferred from raster geometry."""
-        marks = self._panel_marks[page_no]
-        if not any(letter != "a" for letter, _ in marks):
-            return None
-        previous_marks = self._panel_marks[page_no - 1]
-        if not any(letter == "a" for letter, _ in previous_marks):
-            return None
-        return self._split_from_marks(page_no, previous_marks, marks)
+        prev = page_no - 1
+        for style, marks in enumerate(self._panel_marks[page_no]):
+            if not any(letter != "a" for letter, _ in marks):
+                continue
+            previous_marks = self._panel_marks[prev][style]
+            if any(letter == "a" for letter, _ in previous_marks):
+                split = self._split_from_marks(page_no, previous_marks, marks)
+                if split is not None:
+                    if style:  # Bare axis letters must not override explicit panel marks.
+                        idx, crop = split
+                        anchor = self._figure_matches_cache[page_no][idx]
+                        if (any(crop.contains(r) for _, r in self._panel_marks[prev][0])
+                                or any(anchor.contains(r) for _, r in self._panel_marks[page_no][0])):
+                            continue
+                    return split
+        return None
 
     @classmethod
     def _above_split_caption(cls, rect: Rect, caption: FigureCaptionPDF) -> bool:
@@ -6808,6 +6862,11 @@ class ArticlePDF:
         return any(
             top < line.rect.y1 and line.rect.y0 < bottom
             and not any(part.contains(line.rect) for part in parts)
+            # A centered folio widens at page 10 and stops matching the
+            # repeated text rectangle, but is still in the running band.
+            and not (line.text.strip().isdecimal() and (
+                line.rect.intersects(self.footer_rect) or line.rect.intersects(self.header_rect)
+            ))
             for block in self._text_cache[page_no] if not self._is_running_matter(block.rect)
             for line in block.lines
         )
@@ -6824,10 +6883,10 @@ class ArticlePDF:
         """A short printed marker, not a full legend mentioning a continuation."""
         return cls._CONTINUED_CAPTION.fullmatch(caption.text.strip()) is not None
 
-    def _marker_labels_on_page(self, page_no: int) -> tuple[str, ...]:
-        """List marker labels in reading order without indexing ordinary captions."""
-        return tuple(c.label for c in self._figure_captions_cache[page_no]
-                     if self._is_continuation_marker(c))
+    def _marker_labels_on_page(self, page_no: int) -> dict[str, None]:
+        """Index marker labels in reading order without indexing ordinary captions."""
+        return dict.fromkeys(c.label for c in self._figure_captions_cache[page_no]
+                             if self._is_continuation_marker(c))
 
     def _marker_anchor(self, page_no: int, label: str) -> int | None:
         """Find the unique full legend bordering this uninterrupted run of markers.

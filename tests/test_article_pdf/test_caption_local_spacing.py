@@ -61,12 +61,15 @@ def test_caption_font_has_its_own_leading(
             assert caption.lines_no == line_count
 
 
-def test_inline_symbol_does_not_set_the_next_lines_leading() -> None:
+@pytest.mark.parametrize("first_row", [True, False])
+def test_inline_symbol_does_not_set_the_next_lines_leading(first_row: bool) -> None:
     """A tall glyph bridges native fragments, but cannot draw body text into the caption."""
     with pymupdf.open() as doc:
         page = doc.new_page()
-        for x, y, text in [(80, 100, "Figure 1. Measurements with several indicators,"),
-                           (80, 112, "including two text fragments and an image:"),
+        if first_row:
+            page.insert_text((80, 100), "Figure 1. Measurements with several indicators,", fontsize=10)
+        opening = "" if first_row else "Figure 1. "
+        for x, y, text in [(80, 112, opening + "including two text fragments and an image:"),
                            (80, 129, "blue"), (116, 129, "is positive."),
                            (80, 150, "This starts the body paragraph.")]:
             page.insert_text((x, y), text, fontsize=10)
@@ -78,7 +81,7 @@ def test_inline_symbol_does_not_set_the_next_lines_leading() -> None:
                                        for b in article._text_cache[0] for line in b.lines)
         caption, = article._figure_captions_cache[0]
         assert caption.text.endswith("an image: blue is positive.")
-        assert caption.lines_no == 3
+        assert caption.lines_no == (3 if first_row else 2)
 
 
 @pytest.mark.parametrize("kind", ["Figure", "Table"])
