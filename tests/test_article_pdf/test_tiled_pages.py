@@ -2,11 +2,13 @@
 Tests for ArticlePDF pages drawn in tiles.
 """
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
+from unittest.mock import Mock
 
+import pymupdf
 from pymupdf import Rect
-from pytest import approx
+from pytest import MonkeyPatch, approx, mark
 from artfinder.article_pdf import ArticlePDF
 from artfinder.dataclasses import TextLinePDF, TextSpanPDF
 
@@ -99,6 +101,45 @@ class TestJoinFragments:
         joined = ArticlePDF._join_fragments(line, _line(superscript))
 
         assert [span.text for span in joined.spans] == ["the jet.", "37,38"]
+
+
+@mark.parametrize("recovered_side", [None, 0, 1], ids=["neither", "left", "right"])
+def test_caption_seam_with_unknown_glyph_is_kept_once(
+    monkeypatch: MonkeyPatch, recovered_side: int | None
+) -> None:
+    """Use both raw copies to find a seam, even if only one glyph is recovered."""
+    blocks = []
+    drawn = []
+    fragments = (_span("Figure 1. Ag\x00", 62.8, 116.0), _span("\x00Au", 112.1, 130.0))
+    for index, span in enumerate(fragments):
+        bbox = span.rect.x0, span.rect.y0, span.rect.x1, span.rect.y1
+        info = {**asdict(span), "bbox": bbox}
+        line = {"dir": (1.0, 0.0), "bbox": bbox, "spans": [info]}
+        block = {"type": 0, "bbox": bbox, "lines": [line]}
+        blocks.append(block)
+        if index == recovered_side:
+            glyph = {**info, "chars": [
+                {"c": char, "origin": (span.origin[0] + i, span.origin[1])}
+                for i, char in enumerate(span.text.replace("\x00", "−"))
+            ]}
+            drawn.append({**block, "lines": [{**line, "spans": [glyph]}]})
+    layout = Mock()
+    layout.extractDICT.return_value = {"blocks": blocks}
+    monkeypatch.setattr(ArticlePDF, "_text_layout", lambda self, page: layout)
+    monkeypatch.setattr(ArticlePDF, "TILE_MIN_REPEATED_GLYPHS", 1)
+    if drawn:
+        retry_page = Mock()
+        retry_page.get_textpage.return_value.extractRAWDICT.return_value = {"blocks": drawn}
+        recover = ArticlePDF._recover_text_glyphs
+        monkeypatch.setattr(ArticlePDF, "_recover_text_glyphs",
+                            staticmethod(lambda page, blocks: recover(retry_page, blocks)))
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.draw_rect(Rect(62.8, 20, 160.0, 77.0), fill=(0, 0, 0))
+        data = doc.tobytes()
+    with ArticlePDF(data, identifier="damaged-tile-seam") as article:
+        expected = "Ag � Au" if recovered_side is None else "Ag−Au"
+        assert article.get_figures(0)["1"].caption.text == expected
 
 
 class TestTiledPage:

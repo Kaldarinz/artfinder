@@ -50,21 +50,23 @@ def _column(texts: list[str], x: float, y: float = 400) -> TextBlockPDF:
 
 
 @pytest.mark.parametrize("kind", ["Figure", "Table"])
-@pytest.mark.parametrize("hyphenated", [False, True])
-def test_caption_continues_in_column_order(kind: str, hyphenated: bool) -> None:
+@pytest.mark.parametrize(
+    ("hyphen", "damage"), [("", ""), ("-", ""), ("", "\x85"), ("-", "\x85"), ("\xad", "\x85")]
+)
+def test_caption_continues_in_column_order(kind: str, hyphen: str, damage: str) -> None:
     """Read down the left column, then the right, preserving caption bounds."""
 
     left = _column(
         [
             f"{kind} 6. Measurements of",
             "the sample showing",
-            "the dependence on pres-" if hyphenated else "the dependence on",
+            f"the dependence on pres{hyphen}" if hyphen else "the dependence on",
         ],
         50,
     )
     right = _column(
         [
-            "sure during deposition;" if hyphenated else "pressure during deposition;",
+            f"{damage}{'sure' if hyphen else 'pressure'} during deposition;",
             "inset shows the structure",
             "and the final peak position.",
         ],
@@ -82,8 +84,9 @@ def test_caption_continues_in_column_order(kind: str, hyphenated: bool) -> None:
             if kind == "Figure"
             else article._table_captions_cache[0]
         )
+        pressure = ("pres � sure" if hyphen else "� pressure") if damage else "pressure"
         assert {caption.label: caption.text for caption in captions} == {
-            "6": "Measurements of the sample showing the dependence on pressure "
+            "6": f"Measurements of the sample showing the dependence on {pressure} "
             "during deposition; inset shows the structure and the final peak position.",
             "7": "Separate caption.",
         }

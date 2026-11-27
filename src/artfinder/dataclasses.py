@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, List, Optional, Sequence, Union
 from pymupdf import Rect, Matrix
 
+from artfinder._pdf_text import INVALID_TEXT_CONTROLS
 
 
 class CrossrefRateLimit(NamedTuple):
@@ -505,6 +506,13 @@ class TextSpanPDF:
     "Alpha value (opacity) from 0 (transparent) to 255 (opaque)."
     text: str
     "The actual text of the span."
+    _original_text: str | None = field(default=None, repr=False, compare=False)
+    "Pre-recovery text, kept only while matching repeated glyphs at tile seams."
+
+    @property
+    def _seam_text(self) -> str:
+        """Text as decoded before glyph recovery, for matching duplicate edges."""
+        return self.text if self._original_text is None else self._original_text
 
     def insert_text_dict(self) -> dict:
         """Return a dict suitable for insert_text() method of Shape object."""
@@ -540,6 +548,7 @@ class TextSpanPDF:
             color=color,
             alpha=info.get("alpha", 255),
             text=info.get("text", ""),
+            _original_text=info.get("_original_text"),
         )
 
 @dataclass(frozen=True)
@@ -604,8 +613,10 @@ class TextBlockPDF:
         lines: list[TextLinePDF] = []
         for line in info.get("lines", []):
             text_line = TextLinePDF.from_dict(line)
-            if skip_blank_lines and text_line.text.isspace():
-                continue
+            if skip_blank_lines:
+                text = text_line.text
+                if not text or (text.isspace() and not INVALID_TEXT_CONTROLS.search(text)):
+                    continue
             lines.append(text_line)
         
         rect = Rect(*info.get("bbox", (0, 0, 0, 0)))

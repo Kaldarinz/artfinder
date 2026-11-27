@@ -8,8 +8,9 @@ import pymupdf
 import pytest
 from pymupdf import Rect
 
-from artfinder._raster_captions import RasterCaption
+from artfinder._raster_captions import RasterCaption, _ocr_lines
 from artfinder.article_pdf import ArticlePDF
+from artfinder.dataclasses import TextBlockPDF
 
 
 def _raster_pdf(path: Path, *, native: bool = False, annotation: bool = False) -> None:
@@ -91,12 +92,18 @@ def test_late_ocr_failure_preserves_captions(error: Exception) -> None:
         page.draw_rect(Rect(80, 200, 250, 300), fill=(0, 1, 0))
         page.insert_text((80, 320), "Figure 2. Native.")
         data = doc.tobytes()
-    first = RasterCaption("Figure 1. Recovered.", Rect(100, 245, 260, 270),
-                          1, Rect(100, 150, 260, 240))
+    [(_, text)] = _ocr_lines("5\t1\t1\t1\t1\t1\t100\t245\t160\t25\t99\t"
+                             "Figure\x00 1. \x005 mV\t± 0.2\x85µV.\r\n")
+    first = RasterCaption(text, Rect(100, 245, 260, 270), 1, Rect(100, 150, 260, 240))
     with ArticlePDF(data, identifier="ocr-error") as article, patch(
         "artfinder.article_pdf.which", return_value="tesseract"
     ), patch("artfinder.article_pdf.read_raster_caption", side_effect=[first, error]):
-        assert article.figure_captions == {"1": "Recovered.", "2": "Native."}
+        bbox = (100, 250, 105, 260)
+        noise = TextBlockPDF.from_dict({"type": 0, "lines": [
+            {"bbox": bbox, "spans": [{"text": "\x85", "bbox": bbox}]},
+        ]})
+        article._text_cache[0] += (noise,)
+        assert article.figure_captions == {"1": "� 5 mV ± 0.2 � µV.", "2": "Native."}
 
 
 def test_no_tesseract_still_extracts_native(

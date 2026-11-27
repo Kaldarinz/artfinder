@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 else:
     from pymupdf import Page
 
+from artfinder._pdf_text import INVALID_TEXT_CONTROLS, TEXT_CONTROL_RANGES, UNKNOWN_GLYPH
 from artfinder._raster_captions import read_raster_caption
 from artfinder._split_figures import (
     PanelMark, aligned_panel_columns, continues_panel_sequence, ordered_panel_row, raster_row_size,
@@ -80,6 +81,8 @@ _InlinePayloads = dict[int, tuple[bytes, bytes | None]]
 _SidebarKey = tuple[Rect, tuple[int, ...], float]  # Position, fill color, opacity.
 # PyMuPDF exports its encryption constants dynamically.
 _KEEP_ENCRYPTION: int = getattr(pymupdf, "PDF_ENCRYPT_KEEP")
+_DAMAGED_CAPTION_SEPARATOR = re.compile(rf"[\ufffd{TEXT_CONTROL_RANGES}]+")
+_TextSpanAnchor = tuple[str, float, tuple[float, float], tuple[float, float], int, int]
 
 
 class _SeparatedCaption(TextBlockPDF):
@@ -232,13 +235,23 @@ class ArticlePDF:
     """Lowest value every component of a colour must reach for it to be taken
     as white, which leaves a drawing painted in it invisible on the page."""
     _CAPTION_NUMBER_PATTERN = r"(?:(?P<prefix>[A-Z])\s?)?(?P<number>\d+(?:\.\d+)*)"
-    _CAPTION_LABEL_END = r"(?!\w|\.\d)[^\w(\[]*"
+    # A bad glyph between “Figure” and its number can be a separator. After
+    # the number it may be part of the legend, as can a sign like “−” in “−5 mV”.
+    _CAPTION_OPEN_SPACE = rf"[\s\ufffd{TEXT_CONTROL_RANGES}]"
+    _CAPTION_CONTINUATION_PREFIX = re.compile(rf"^{_CAPTION_OPEN_SPACE}+")
+    _CAPTION_LAYOUT_SPACE = rf"[^\S{TEXT_CONTROL_RANGES}]"
+    _CAPTION_LABEL_END = (
+        rf"(?!\w|\.\d){_CAPTION_LAYOUT_SPACE}*"
+        rf"(?:\.{_CAPTION_LAYOUT_SPACE}*—|[.:;,|*—]|–(?!\s*\d)|-(?!\s*\d)(?=\s|$))?"
+        # A reference in parentheses can end in both a period and a `)`.
+        rf"{_CAPTION_LAYOUT_SPACE}*(?:\){_CAPTION_LAYOUT_SPACE}*)?"
+    )
     _CAPTION_LABEL_PATTERN = rf"{_CAPTION_NUMBER_PATTERN}(?P<suffix>S)?{_CAPTION_LABEL_END}"
     """Shared label grammar: an optional letter and dot-separated numbers.
     The boundary also prevents backtracking to a shorter label in `A2.1a`."""
     _FIGURE_CAPTION_START = (
-        r"^\s*(?:(?P<supp>supplementary|supplemental|supporting)\s+)?"
-        r"Fig(?:ure)?(?:\.\s*|\s+)"
+        rf"^{_CAPTION_OPEN_SPACE}*(?:(?P<supp>supplementary|supplemental|supporting){_CAPTION_OPEN_SPACE}+)?"
+        rf"Fig(?:ure)?(?:\.{_CAPTION_OPEN_SPACE}*|{_CAPTION_OPEN_SPACE}+)"
     )
     CAPTION_PATTERN = re.compile(
         rf"{_FIGURE_CAPTION_START}{_CAPTION_LABEL_PATTERN}", re.IGNORECASE
@@ -259,8 +272,8 @@ class ArticlePDF:
         re.IGNORECASE,
     )
     TABLE_CAPTION_PATTERN = re.compile(
-        r"^\s*(?:(?P<supp>supplementary|supplemental|supporting)\s+)?"
-        rf"Table\s+{_CAPTION_LABEL_PATTERN}",
+        rf"^{_CAPTION_OPEN_SPACE}*(?:(?P<supp>supplementary|supplemental|supporting){_CAPTION_OPEN_SPACE}+)?"
+        rf"Table{_CAPTION_OPEN_SPACE}+{_CAPTION_LABEL_PATTERN}",
         re.IGNORECASE,
     )
     """Pattern of a table caption opening, e.g. `Table 1.`, `Table S2.` or
@@ -2241,7 +2254,8 @@ class ArticlePDF:
                 if group[0].rect.y0 > max_start:
                     continue
                 text = self.SUPPLEMENT_HEADING_PATTERN.sub(
-                    "", self._join_caption_lines(group, keep_hyphens=True), count=1
+                    "", self._join_caption_lines(group, keep_hyphens=True, mark_controls=False),
+                    count=1,
                 )
                 if self._is_title_like(text):
                     candidates.append((size, text))
@@ -2399,7 +2413,9 @@ class ArticlePDF:
         group = self._title_line_groups(opening, opening_font[1], max_gap=max_gap)[0]
         if needs_byline and not self._has_affiliated_byline(group[-1], lines[len(group):]):
             return None
-        return self._clean_metadata_title(self._join_caption_lines(group, keep_hyphens=True))
+        return self._clean_metadata_title(
+            self._join_caption_lines(group, keep_hyphens=True, mark_controls=False)
+        )
 
     def _title_line_groups(
         self, lines: list[TextLinePDF], size: float, *, max_gap: float = TITLE_MAX_LINE_GAP
@@ -3191,6 +3207,105 @@ class ArticlePDF:
             return text_only
         return native
 
+    @staticmethod
+    def _recover_text_glyphs(page: Page, blocks: list[dict]) -> bool:
+        """Recover invalid characters from aligned drawn text where possible.
+
+        Leave unrecoverable controls in place until caption assembly so that
+        repeated glyphs across tile seams can still be recognized.
+
+        Parameters
+        ----------
+        page : Page
+            Source for a second text extraction if controls were found.
+        blocks : list[dict]
+            Text block dictionaries to update in place.
+
+        Returns
+        -------
+        bool
+            Whether any span was recovered and retained its original seam text.
+        """
+        def spans(blocks: list[dict]) -> Iterator[tuple[dict, dict]]:
+            for block in blocks:
+                for line in block["lines"]:
+                    for span in line["spans"]:
+                        yield line, span
+
+        def anchor(line: dict, span: dict) -> _TextSpanAnchor:
+            return (span["font"], span["size"], span["origin"], line["dir"],
+                    span["color"], span.get("alpha", 255))
+
+        damaged = [
+            (anchor(line, span), span) for line, span in spans(blocks)
+            if INVALID_TEXT_CONTROLS.search(span["text"])
+        ]
+        if not damaged:
+            return False
+        ignore_actual = getattr(pymupdf, "TEXT_IGNORE_ACTUALTEXT", 0)
+        if not ignore_actual:
+            return False
+
+        # Malformed /ActualText can hide correctly encoded drawn glyphs.
+        # Never use raw CID values as Unicode evidence for a replacement.
+        flags = pymupdf.TEXTFLAGS_DICT & ~(
+            pymupdf.TEXT_PRESERVE_IMAGES | pymupdf.TEXT_CID_FOR_UNKNOWN_UNICODE
+        )
+        drawn = page.get_textpage(flags=flags | ignore_actual).extractRAWDICT()
+        alternatives: dict[_TextSpanAnchor, list[list[dict]]] = {key: [] for key, _ in damaged}
+        for line, span in spans(drawn["blocks"]):
+            if (key := anchor(line, span)) in alternatives:
+                alternatives[key].append(span["chars"])
+
+        proposed: list[tuple[dict, dict[int, dict]]] = []
+        evidence: dict[tuple[float, float], set[str]] = {}
+        for key, span in damaged:
+            # Reject overprints before comparing text. Span widths themselves
+            # can differ because MuPDF lays out /ActualText independently.
+            if len(alternatives[key]) != 1:
+                continue
+            other, = alternatives[key]
+            text = span["text"]
+            if len(other) != len(text):
+                continue
+            glyphs: dict[int, dict] = {}
+            for i, (original, char) in enumerate(zip(text, other)):
+                glyph = char["c"]
+                if original == glyph:
+                    continue
+                if not INVALID_TEXT_CONTROLS.fullmatch(original):
+                    break
+                if (len(glyph) == 1 and glyph.isprintable() and not glyph.isspace()
+                        and glyph != "\ufffd" and not char.get("synthetic", False)):
+                    glyphs[i] = char
+            else:
+                if glyphs:
+                    proposed.append((span, glyphs))
+                    for char in glyphs.values():
+                        evidence.setdefault(char["origin"], set())
+
+        if not evidence:
+            return False
+        # An overprint can start inside the damaged span, so its own span
+        # anchor differs even though the candidate glyph originates there.
+        for _, span in spans(drawn["blocks"]):
+            for char in span["chars"]:
+                if char["origin"] in evidence and not char.get("synthetic", False):
+                    evidence[char["origin"]].add(char["c"])
+        recovered = False
+        for span, glyphs in proposed:
+            original_text = span["text"]
+            restored = list(original_text)
+            for i, char in glyphs.items():
+                if evidence[char["origin"]] == {char["c"]}:
+                    restored[i] = char["c"]
+            text = "".join(restored)
+            if text != original_text:
+                span["_original_text"] = original_text
+                span["text"] = text
+                recovered = True
+        return recovered
+
     def _get_raw_text_blocks_from_page(self, page_no: int) -> tuple[TextBlockPDF, ...]:
         """
         Internal method to get all non blank text blocks from a page.
@@ -3209,20 +3324,23 @@ class ArticlePDF:
             Non-blank text blocks on the page.
         """
 
-        result: list[TextBlockPDF] = []
-        text_blocks = [
-            TextBlockPDF.from_dict(block)
-            for block in self._text_layout(self._page(page_no)).extractDICT()["blocks"]
+        page = self._page(page_no)
+        blocks = [
+            block for block in self._text_layout(page).extractDICT()["blocks"]
             if block["type"] == 0
         ]
-        for block in text_blocks:
-            # Skip blank blocks
-            if len(block.text) == 0 or block.text.isspace():
-                continue
-            result.append(block)
+        recovered = self._recover_text_glyphs(page, blocks)
+        joined = self._join_tile_fragments(tuple(
+            block for block in map(TextBlockPDF.from_dict, blocks) if block.lines
+        ))
+        if recovered:
+            for block in joined:
+                for line in block.lines:
+                    for span in line.spans:
+                        span._original_text = None
         return tuple(
             part
-            for block in self._join_tile_fragments(tuple(result))
+            for block in joined
             for part in self._normalize_caption_block(self._join_word_lines(block))
         )
 
@@ -3523,12 +3641,12 @@ class ArticlePDF:
             Whether the fragment continues the line starting with its last glyph.
         """
 
-        last = line.spans[-1].text[-1:]
+        last = line.spans[-1]._seam_text[-1:]
         return (
             cls._is_tile_seam(line, fragment)
             and fragment.rect.x0 < line.rect.x1 - cls.TILE_SEAM_TOLERANCE
             and last != ""
-            and fragment.spans[0].text[:1] == last
+            and fragment.spans[0]._seam_text[:1] == last
         )
 
     @classmethod
@@ -3559,11 +3677,24 @@ class ArticlePDF:
         """
 
         spans = list(fragment.spans)
+        joined_spans = list(line.spans)
         if cls._repeats_last_glyph(line, fragment):
-            spans[0] = replace(spans[0], text=spans[0].text[1:])
+            last, first = joined_spans[-1], spans[0]
+            original = first._seam_text[0]
+            left, right = last.text[-1], first.text[0]
+            if right != original and left != right:
+                # Retain a corroborated copy, but never choose between two
+                # conflicting recoveries of the same decoded glyph.
+                glyph = right if left == original else original
+                joined_spans[-1] = replace(
+                    last, text=last.text[:-1] + glyph, _original_text=last._seam_text
+                )
+            spans[0] = replace(
+                first, text=first.text[1:],
+                _original_text=first._seam_text[1:] if first._original_text is not None else None,
+            )
             if not spans[0].text:
                 spans.pop(0)
-        joined_spans = list(line.spans)
         if spans:
             last, first = joined_spans[-1], spans[0]
             if (
@@ -3585,7 +3716,12 @@ class ArticlePDF:
                     else ""
                 )
                 joined_spans[-1] = replace(
-                    last, rect=span_rect, text=last.text + separator + first.text
+                    last, rect=span_rect, text=last.text + separator + first.text,
+                    _original_text=(
+                        last._seam_text + separator + first._seam_text
+                        if last._original_text is not None or first._original_text is not None
+                        else None
+                    ),
                 )
                 spans.pop(0)
         rect = Rect(line.rect)
@@ -4218,7 +4354,7 @@ class ArticlePDF:
         return text.strip()
 
     @classmethod
-    def _caption_line_text(cls, line: TextLinePDF) -> str:
+    def _caption_line_text(cls, line: TextLinePDF, *, mark_controls: bool = False) -> str:
         """
         Assemble a single line's text from its spans for figure captions.
 
@@ -4232,6 +4368,8 @@ class ArticlePDF:
         ----------
         line : TextLinePDF
             Line to assemble text from.
+        mark_controls : bool, optional
+            Mark unrecoverable glyphs before normalizing layout whitespace.
 
         Returns
         -------
@@ -4253,6 +4391,8 @@ class ArticlePDF:
                     pieces.append(" ")
             pieces.append(span.text)
         raw = "".join(pieces)
+        if mark_controls:
+            raw = INVALID_TEXT_CONTROLS.sub(UNKNOWN_GLYPH, raw)
         text = cls._normalize_caption_whitespace(raw)
         ends_with_soft_hyphen = text.endswith("\xad")
         text = text.replace("\xad", "").rstrip()
@@ -4305,7 +4445,7 @@ class ArticlePDF:
         return frozenset(pairs)
 
     def _join_caption_lines(
-        self, lines: Iterable[TextLinePDF], keep_hyphens: bool = False
+        self, lines: Iterable[TextLinePDF], keep_hyphens: bool = False, *, mark_controls: bool = True
     ) -> str:
         """
         Join a figure caption's lines into clean text.
@@ -4326,6 +4466,8 @@ class ArticlePDF:
         keep_hyphens : bool, optional
             Keep every plain "-" at a line end, for text that is not hyphenated
             to wrap, such as a title set ragged.
+        mark_controls : bool, optional
+            Mark unrecoverable glyphs in captions, not page-derived titles.
 
         Returns
         -------
@@ -4343,14 +4485,16 @@ class ArticlePDF:
 
         result = ""
         for line in lines:
-            text = self._caption_line_text(line)
+            text = self._caption_line_text(line, mark_controls=mark_controls)
             if not text:
                 continue
             if not result:
                 result = text
                 continue
+            # A line-leading replacement is not proof of a word split.
+            separator = " " if mark_controls and text.startswith("\ufffd") else ""
             if result.endswith("\xad"):
-                result = result[:-1] + text
+                result = result[:-1] + separator + text
             elif result.endswith("-"):
                 w1_match = word_end_pattern.search(result[:-1])
                 w2_match = word_start_pattern.match(text)
@@ -4364,7 +4508,7 @@ class ArticlePDF:
                 )
                 if not keep_hyphen:
                     result = result[:-1]
-                result += text
+                result += separator + text
             else:
                 result += " " + text
         return result
@@ -4434,20 +4578,25 @@ class ArticlePDF:
                 logger.debug(f"Raster caption OCR unavailable: {exc}")
                 break  # Merge captions recovered before the OCR engine failed.
             if raster is None or any(
-                block.rect.intersects(raster.rect) for block in self._text_cache[page_no]
+                block.rect.intersects(raster.rect)
+                and INVALID_TEXT_CONTROLS.sub("", block.text).strip()
+                for block in self._text_cache[page_no]
             ):
                 continue
             match = self._raster_caption_opening(raster.text)
             if match is None:
                 continue
             label = self._caption_label(match)
-            text = self._normalize_caption_whitespace(raster.text[match.end():])
+            text = self._normalize_caption_whitespace(
+                INVALID_TEXT_CONTROLS.sub(UNKNOWN_GLYPH, raster.text[match.end():])
+            )
             if label in clear_labels or label in raster_labels or not text:
                 continue
             raster_labels.add(label)
             recovered.setdefault(page_no, []).append(
                 FigureCaptionPDF(
-                    matched_pattern=match.group(), label=label, text=text,
+                    matched_pattern=_DAMAGED_CAPTION_SEPARATOR.sub(" ", match.group()),
+                    label=label, text=text,
                     font_props=(0, 0, "", 0.0), lines_no=raster.lines_no,
                     rect=raster.rect, raster_figure_rect=raster.figure_rect,
                 )
@@ -4770,7 +4919,7 @@ class ArticlePDF:
 
         if len(caption.lines) < 2 or len(caption.lines) != len(following.lines):
             return False
-        following_text = following.text.lstrip()
+        following_text = cls._CAPTION_CONTINUATION_PREFIX.sub("", following.text)
         if (
             caption.text.rstrip().endswith((".", "!", "?"))
             or not following_text[:1].islower()
@@ -4853,7 +5002,7 @@ class ArticlePDF:
                 # A full final line and a lowercase/digit opening are evidence
                 # of a sentence carried across the page, not a new paragraph.
                 last = self._line_core(lines[-1])
-                first_text = following[0].text.lstrip()
+                first_text = self._CAPTION_CONTINUATION_PREFIX.sub("", following[0].text)
                 if (
                     caption.rect.x1 - last.x1 > last.height
                     or not first_text
@@ -5308,7 +5457,7 @@ class ArticlePDF:
                     )
                     fig_captures.append(
                         FigureCaptionPDF(
-                            matched_pattern=pattern_text,
+                            matched_pattern=_DAMAGED_CAPTION_SEPARATOR.sub(" ", pattern_text),
                             label=self._caption_label(match),
                             font_props=font_props,
                             text=text,

@@ -197,7 +197,7 @@ def test_local_leading_does_not_bridge_a_font_change(
 
 @pytest.mark.parametrize("kind", ["Figure", "Table"])
 @pytest.mark.parametrize(
-    "obstruction", ["none", "font", "indent", "finished", "opening", "gap"]
+    "obstruction", ["none", "damaged", "font", "indent", "finished", "opening", "gap"]
 )
 def test_caption_continues_across_page_break(
     tmp_path: Path, kind: str, obstruction: str
@@ -242,6 +242,10 @@ def test_caption_continues_across_page_break(
         document.save(source)
 
     with ArticlePDF(source) as article:
+        if obstruction == "damaged":
+            span = article._text_cache[1][0].lines[0].spans[0]
+            assert span.text.startswith("their measured")
+            span.text = "\x85" + span.text
         # Isolate page-break recognition from the sparse document's median.
         article.__dict__["line_pitch"] = 18.0
         cache = (
@@ -249,8 +253,9 @@ def test_caption_continues_across_page_break(
             else article._table_captions_cache
         )
         caption = cache[0][0]
-        if obstruction in {"none", "gap"}:
-            assert "their measured dependence on temperature" in caption.text
+        if obstruction in {"none", "damaged", "gap"}:
+            start = "� their" if obstruction == "damaged" else "their"
+            assert f"{start} measured dependence on temperature" in caption.text
             assert caption.text.endswith(
                 "temperature" if obstruction == "gap" else "composition."
             )

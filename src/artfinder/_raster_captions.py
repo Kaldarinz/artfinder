@@ -40,14 +40,17 @@ def _ocr_lines(tsv: str) -> list[tuple[Rect, str]]:
         Text lines and their enclosing rectangles in pixmap coordinates.
     """
     words: dict[tuple[str, ...], list[tuple[Rect, str]]] = defaultdict(list)
-    for row in tsv.splitlines():
+    # Only LF delimits TSV rows. Python splitlines() would also drop text
+    # following an embedded control such as NEL in a word field.
+    for row in tsv.split("\n"):
         fields = row.split("\t", 11)
-        if len(fields) != 12 or fields[0] != "5" or not fields[-1].strip():
+        if len(fields) != 12 or fields[0] != "5":
+            continue
+        word = fields[-1].strip(" \t\r")
+        if not word:
             continue
         x, y, width, height = map(int, fields[6:10])
-        words[tuple(fields[1:5])].append(
-            (Rect(x, y, x + width, y + height), fields[-1].strip())
-        )
+        words[tuple(fields[1:5])].append((Rect(x, y, x + width, y + height), word))
     lines: list[tuple[Rect, str]] = []
     for line_words in words.values():
         rect = Rect()

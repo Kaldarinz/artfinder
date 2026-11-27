@@ -91,11 +91,14 @@ def test_split_panel_before_a_continuation_marker(tmp_path: Path) -> None:
 
 def _captioned_pages(captions: list[str]) -> bytes:
     """Build distinct page-local drawings, each with its own printed caption."""
+    unicode_font = pymupdf.Font("helv").buffer if any(not c.isascii() for c in captions) else None
     with pymupdf.open() as doc:
         for i, caption in enumerate(captions):
             page = doc.new_page()
             page.draw_rect(Rect(80, 100, 200 + 5 * i, 200), fill=(1, 0, 0))
-            page.insert_text((80, 225), caption)
+            if unicode_font is not None:
+                page.insert_font(fontname="Caption", fontbuffer=unicode_font)
+            page.insert_text((80, 225), caption, fontname="Caption" if unicode_font else "helv")
         return bytes(doc.tobytes())
 
 
@@ -161,9 +164,10 @@ def test_physical_crop_resolves_only_the_required_prefix(n: int) -> None:
         assert article.get_figures(0)["1"].following_parts[n - 1][1] is crop
 
 
-def test_explicit_run_keeps_original_caption_and_anchor() -> None:
+@pytest.mark.parametrize("delimiter", [". ", ".—"])
+def test_explicit_run_keeps_original_caption_and_anchor(delimiter: str) -> None:
     data = _captioned_pages(["Fig. S2. Original legend.", "Fig. S2. Continued.",
-                             "Fig. S2. (CONTINUED)"])
+                             f"Fig. S2{delimiter}(CONTINUED)"])
     with ArticlePDF(data, identifier="run") as article:
         assert article.figure_count == 1
         assert article.figure_captions == {"S2": "Original legend."}
