@@ -3,6 +3,7 @@ Tests for ArticlePDF figure rectangle extraction.
 """
 
 import json
+import pymupdf
 import pytest
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -213,3 +214,56 @@ class TestFramePieces:
         for figure in article.figures.values():
             assert figure.rect.y1 <= figure.caption.rect.y0
             assert figure.rect.height > ArticlePDF.MIN_FIGURE_SIDE
+
+
+@pytest.mark.parametrize(
+    ("x", "next_fill", "next_opacity", "retained"),
+    [
+        (1, 0.3, 1.0, False),
+        (379, 0.3, 1.0, False),
+        (50, 0.3, 1.0, True),
+        (1, 0.7, 1.0, True),
+        (1, 0.3, 0.4, True),
+        (1, None, 1.0, True),
+    ],
+    ids=["left-edge", "right-edge", "interior", "different-color", "different-opacity", "one-page"],
+)
+def test_only_repeating_edge_backplates_are_excluded(
+    x: int, next_fill: float | None, next_opacity: float, retained: bool
+) -> None:
+    """A sidebar belongs to the page, not to a nearby figure cluster."""
+    box = Rect(x, 120, x + 20, 270)
+    with pymupdf.open() as doc:
+        first = doc.new_page(width=400, height=400)
+        # Repainting the same shape twice on one page does not count as repetition.
+        for _ in range(2):
+            first.draw_rect(box, color=None, fill=(0.3,) * 3)
+        second = doc.new_page(width=400, height=400)
+        if next_fill is not None:
+            second.draw_rect(
+                box, color=None, fill=(next_fill,) * 3, fill_opacity=next_opacity
+            )
+        pdf = doc.tobytes()
+    with ArticlePDF(pdf, identifier="sidebar") as article:
+        assert (box in article._get_figure_graphics(0, [], [])) is retained
+        assert box in article.get_drawing_rects(0)
+
+
+@pytest.mark.parametrize(
+    ("fill", "opacity"), [((1.0,) * 3, 1.0), ((0.3,) * 3, 0.0)],
+    ids=["white", "transparent"],
+)
+def test_invisible_fill_does_not_make_a_sidebar(
+    fill: tuple[float, ...], opacity: float
+) -> None:
+    """A visible stroke cannot be disqualified by an invisible fill elsewhere."""
+    box = Rect(1, 120, 21, 270)
+    with pymupdf.open() as doc:
+        first = doc.new_page(width=400, height=400)
+        first.draw_rect(box, color=(0, 0, 0), fill=fill, fill_opacity=opacity)
+        second = doc.new_page(width=400, height=400)
+        second.draw_rect(box, color=None, fill=fill, fill_opacity=opacity)
+        pdf = doc.tobytes()
+    with ArticlePDF(pdf, identifier="invisible-fill") as article:
+        assert box in article._get_figure_graphics(0, [], [])
+        assert article._get_figure_graphics(1, [], []) == []

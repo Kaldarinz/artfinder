@@ -72,3 +72,31 @@ def test_caption_list_continues_on_a_text_only_page(tmp_path: Path) -> None:
 
     with ArticlePDF(path) as article:
         assert [set(article.get_figures(i)) for i in range(4)] == [{"1", "2"}, set(), set(), {"2"}]
+
+
+@pytest.mark.parametrize("decoration", ["text-only", "edge-rule", "bounds-rejected"])
+def test_caption_list_page_without_figures_does_not_load_other_drawings(
+    decoration: str,
+) -> None:
+    """A caption-only lookup need not look for sidebars on the other pages."""
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.draw_rect((80, 150, 180, 210), fill=(0.3,) * 3)
+        page.insert_text((50, 245), "Figure 1: First measurement.")
+        page.insert_text((50, 340), "Figure 2: Second measurement.")
+        page = doc.new_page()
+        page.insert_text((50, 50), "Figure captions")
+        page.insert_text((50, 100), "Figure 1: First measurement.")
+        page = doc.new_page()
+        if decoration == "edge-rule":
+            page.draw_rect((1, 120, 2, 420), color=None, fill=(0.3,) * 3)
+        elif decoration == "bounds-rejected":
+            # This unrotated drawing extends past the displayed page height.
+            page.draw_rect((1, 120, 21, 630), color=None, fill=(0.3,) * 3)
+            page.set_rotation(90)
+        page.insert_text((50, 100), "Figure 2: Second measurement.")
+        pdf = doc.tobytes()
+
+    with ArticlePDF(pdf, identifier="text-only-list") as article:
+        assert article.get_figure_caption_rects(2) == []
+        assert set(article._drawings_cache) == {2}

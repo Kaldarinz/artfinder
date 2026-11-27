@@ -77,6 +77,7 @@ _Component = TypeVar("_Component", DrawingObjectPDF, ImageInfoPDF, TextBlockPDF)
 _Captioned = TypeVar("_Captioned", FigurePDF, TablePDF)
 _FigureLayer = Literal["figure", "vectors", "image", "text"]
 _InlinePayloads = dict[int, tuple[bytes, bytes | None]]
+_SidebarKey = tuple[Rect, tuple[int, ...], float]  # Position, fill color, opacity.
 # PyMuPDF exports its encryption constants dynamically.
 _KEEP_ENCRYPTION: int = getattr(pymupdf, "PDF_ENCRYPT_KEEP")
 
@@ -142,6 +143,8 @@ class ArticlePDF:
     "Maximum fraction of page height to consider for header detection."
     FOOTER_MAX_FRACTION = 0.09
     "Maximum fraction of page height to consider for footer detection."
+    SIDEBAR_MAX_FRACTION = 0.09
+    "Maximum width of a filled sidebar as a fraction of page width."
     RECTS_CLIP_PRECISION = 0
     "Precidion digits for clipping rects coordinates."
     MAX_IMAGE_AREA = 0.8
@@ -1052,6 +1055,41 @@ class ArticlePDF:
         return (
             self._rect_key(clip_to_grid(rect, self.RECTS_CLIP_PRECISION))
             in self._running_matter_rects
+        )
+
+    def _sidebar_key(
+        self, drawing: DrawingObjectPDF, page_width: float, fill: tuple[int, ...]
+    ) -> _SidebarKey | None:
+        """Identify a possible painted backplate at an unrotated page edge."""
+        rect = drawing.visible_rect
+        if (
+            len(drawing.items) != 1 or drawing.items[0][0] != "re"
+            or not 0 < rect.width <= page_width * self.SIDEBAR_MAX_FRACTION
+            or rect.height <= rect.width
+            or min(abs(rect.x0), abs(rect.x1 - page_width)) > self.MARGIN
+        ):
+            return None
+        return clip_to_grid(rect, self.RECTS_CLIP_PRECISION), fill, drawing.fill_opacity
+
+    @cached_property
+    def _running_sidebar_keys(self) -> frozenset[_SidebarKey]:
+        """Find narrow edge backplates recurring in position and visible fill.
+
+        These can extend down alongside the body, so they are treated separately
+        from the horizontal header and footer bands.
+        """
+        pages_of_key: dict[_SidebarKey, set[int]] = {}
+        for page_no in range(self.file.page_count):
+            width = self._page(page_no).cropbox.width
+            for drawing in self._drawings_cache[page_no]:
+                fill = self._visible_fill(drawing)
+                if fill is not None:
+                    key = self._sidebar_key(drawing, width, fill)
+                    if key is not None:
+                        pages_of_key.setdefault(key, set()).add(page_no)
+        return frozenset(
+            key for key, pages in pages_of_key.items()
+            if len(pages) >= self.header_min_pages
         )
 
     @cached_property
@@ -5700,6 +5738,27 @@ class ArticlePDF:
             return 0.0
         return Rect(rect).intersect(bounds).get_area() / rect.get_area()
 
+    def _is_visible_paint(self, color: Sequence[float] | None, opacity: float) -> bool:
+        """White and transparent paint do not anchor figure graphics."""
+        return (
+            color is not None and opacity > 0
+            and not all(value >= self.WHITE_LEVEL for value in color)
+        )
+
+    def _visible_fill(self, drawing: DrawingObjectPDF) -> tuple[int, ...] | None:
+        """Return a drawing's fill color only if the fill itself is visible."""
+        if drawing.type in ("f", "fs") and self._is_visible_paint(
+            drawing.fill, drawing.fill_opacity
+        ):
+            return drawing.fill
+        return None
+
+    def _has_visible_stroke(self, drawing: DrawingObjectPDF) -> bool:
+        """Whether a drawing's stroke leaves a visible mark."""
+        return drawing.type in ("s", "fs") and self._is_visible_paint(
+            drawing.color, drawing.stroke_opacity
+        )
+
     def _is_visible_drawing(self, drawing: DrawingObjectPDF) -> bool:
         """
         Internal method to tell whether a drawing shows on the page.
@@ -5719,20 +5778,7 @@ class ArticlePDF:
             Whether the drawing leaves a mark on the page.
         """
 
-        def is_white(color: Sequence[float] | None) -> bool:
-            return color is None or all(value >= self.WHITE_LEVEL for value in color)
-
-        stroked = (
-            drawing.type in ("s", "fs")
-            and drawing.stroke_opacity > 0
-            and not is_white(drawing.color)
-        )
-        filled = (
-            drawing.type in ("f", "fs")
-            and drawing.fill_opacity > 0
-            and not is_white(drawing.fill)
-        )
-        return stroked or filled
+        return self._has_visible_stroke(drawing) or self._visible_fill(drawing) is not None
 
     def _frame_pieces(
         self, drawing_rects: Sequence[Rect], text_rects: Sequence[Rect]
@@ -5873,7 +5919,8 @@ class ArticlePDF:
         Internal method to get the drawings and images a figure can be made of.
 
         Left out are what only looks like part of a figure: the page furniture
-        in the header and footer bands, a table's ruling, a rule of the page
+        in the header and footer bands, recurring sidebar backplates,
+        a table's ruling, a rule of the page
         (a hairline most of the page wide), decoration bleeding off the page
         edge, a frame drawn around text — whole or in pieces (see
         `_frame_pieces`) — the edges of a box fitted around a
@@ -5897,25 +5944,30 @@ class ArticlePDF:
             Rectangles of the drawings and images, as copies.
         """
 
-        page_rect = cast(Rect, self._page(page_no).rect)
+        page = self._page(page_no)
+        page_rect = cast(Rect, page.rect)
         page_area = page_rect.get_area()
-        # Each candidate goes with the width of the stroke it is painted with:
-        # a line of a plot can be drawn thicker than its path is wide.
-        candidates = [
-            (
-                copy(drawing.visible_rect),
-                drawing.width if drawing.type in ("s", "fs") else 0.0,
+        page_width = page.cropbox.width  # Drawing bounds are unrotated.
+        can_repeat = self.file.page_count >= self.header_min_pages
+        candidates: list[tuple[Rect, float, _SidebarKey | None]] = []
+        for drawing in self._drawings_cache[page_no]:
+            fill = self._visible_fill(drawing)
+            if fill is None and not self._has_visible_stroke(drawing):
+                continue
+            # A plot line can be painted thicker than its path is wide.
+            stroke_width = drawing.width if drawing.type in ("s", "fs") else 0.0
+            key = (
+                self._sidebar_key(drawing, page_width, fill)
+                if can_repeat and fill is not None else None
             )
-            for drawing in self._drawings_cache[page_no]
-            if self._is_visible_drawing(drawing)
-        ]
+            candidates.append((copy(drawing.visible_rect), stroke_width, key))
         frame_pieces = self._frame_pieces(
-            [rect for rect, _ in candidates], [*caption_rects, *paragraph_rects]
+            [rect for rect, _, _ in candidates], [*caption_rects, *paragraph_rects]
         )
         candidates = [
             candidate for i, candidate in enumerate(candidates) if i not in frame_pieces
         ]
-        candidates += [(rect, 0.0) for rect in self.get_image_rects(page_no)]
+        candidates += [(rect, 0.0, None) for rect in self.get_image_rects(page_no)]
         if not candidates:
             return []
         table_rects = self.get_table_rects(page_no, copy_rects=False)
@@ -5925,7 +5977,7 @@ class ArticlePDF:
         # the figure is.
         caption_frames = [
             rect
-            for rect, _ in candidates
+            for rect, _, _ in candidates
             for caption in caption_rects
             if rect.contains(caption)
             and max(
@@ -5949,7 +6001,7 @@ class ArticlePDF:
 
         result: list[Rect] = []
         possible_separators: set[int] = set()
-        for rect, stroke_width in candidates:
+        for rect, stroke_width, sidebar_key in candidates:
             if rect.get_area() > page_area * self.MAX_IMAGE_AREA:
                 continue
             if (
@@ -5964,6 +6016,10 @@ class ArticlePDF:
                 and max(rect.width, rect.height)
                 > page_rect.width * self.MIN_PAGE_RULE_LENGTH
             ):
+                continue
+            # An axis title can bridge a sidebar and a plot during clustering.
+            # Check for repetition only after the local page filters have passed.
+            if sidebar_key is not None and sidebar_key in self._running_sidebar_keys:
                 continue
             if not self.header_rect.is_empty and rect.y1 <= self.header_rect.y1 + self.MARGIN:
                 continue
