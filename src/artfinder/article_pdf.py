@@ -227,7 +227,8 @@ class ArticlePDF:
     figure."""
     MAX_CAPTION_FIGURE_OVERLAP = 4.0
     """How far, in points, a figure may reach past the edge of the caption it
-    faces and still count as above or below it."""
+    faces and still count as above or below it. Also allow this much overlap
+    from font boxes when attaching a label beside either edge of a caption."""
     MAX_FIGURE_TEXT_OVERLAP = 0.2
     """Largest fraction of a paragraph or caption a figure may cover when it
     takes in a panel no caption claimed."""
@@ -6371,6 +6372,33 @@ class ArticlePDF:
             bounds = kept
         return bounds
 
+    @classmethod
+    def _expands_into_caption(cls, reach: Rect, span: Rect, caption: Rect) -> bool:
+        """Tell whether a proposed label expansion adds substantial caption overlap.
+
+        Parameters
+        ----------
+        reach : Rect
+            Cluster bounds before attaching the label.
+        span : Rect
+            Bounds enclosing the cluster and the proposed label.
+        caption : Rect
+            Caption that the expanded cluster could cover.
+
+        Returns
+        -------
+        bool
+            Whether the expanded cluster overlaps the caption beyond the font-box
+            tolerance on both axes and covers caption area outside the old bounds.
+        """
+        left, right = max(span.x0, caption.x0), min(span.x1, caption.x1)
+        if right - left <= cls.MAX_CAPTION_FIGURE_OVERLAP:
+            return False
+        top, bottom = max(span.y0, caption.y0), min(span.y1, caption.y1)
+        return bottom - top > cls.MAX_CAPTION_FIGURE_OVERLAP and (
+            left < reach.x0 or right > reach.x1 or top < reach.y0 or bottom > reach.y1
+        )
+
     def _get_figure_clusters_from_page(
         self, page_no: int
     ) -> tuple[FigureClusterPDF, ...]:
@@ -6385,9 +6413,11 @@ class ArticlePDF:
         Lines belonging to detected tables are also left out: a row of cells
         can stretch across the page and pull a one-column figure into the
         opposite column. The cluster also skips text in the body font above it
-        (a section heading) and text across the gutter from a one-column
-        cluster: a panel letter in the next column can lie nearer to this
-        cluster than to its own. Clusters too small to be a figure are dropped.
+        (a section heading), text across the gutter from a one-column cluster,
+        and text that would expand the cluster into a caption. A nearby
+        equation can sit just off the corner of the artwork, so the text alone
+        can clear the caption while the enlarged crop does not. Clusters too
+        small to be a figure are dropped.
 
         Parameters
         ----------
@@ -6440,7 +6470,14 @@ class ArticlePDF:
                         continue
                     if self._is_body_text(block) and rect.y1 <= reach.y0:
                         continue
-                    bounds[i] = self._span(reach, rect)
+                    span = self._span(reach, rect)
+                    # Test the crop, not just the candidate text. An existing
+                    # overlap must not prevent a label growing the opposite edge.
+                    if caption_rects and any(
+                        self._expands_into_caption(reach, span, c) for c in caption_rects
+                    ):
+                        continue
+                    bounds[i] = span
                     added = True
                     break
             bounds = self._merge_clusters(bounds)

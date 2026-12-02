@@ -1,4 +1,4 @@
-"""Text blocks grouping panel letters must not bridge separate figures."""
+"""Regression tests for attaching native PDF text to figure graphics."""
 
 import pymupdf
 import pytest
@@ -70,3 +70,57 @@ def test_multiline_label_still_attaches_in_full() -> None:
         label = next(block for block in article._text_cache[0] if block.text == "Mean size")
         assert len(label.lines) == 2
         assert article.figures["1"].rect == panel | label.rect
+
+
+def test_label_expansion_does_not_cover_caption() -> None:
+    """Keep a nearby panel letter, but not an equation off the lower corner."""
+    panel = Rect(60, 100, 250, 220)
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.draw_rect(panel, color=(0, 0, 1), fill=(0.7, 0.8, 1))
+        # Put the panel letter between the caption and equation in the PDF
+        # stream so the extractor puts them in separate blocks.
+        page.insert_text((60, 236), "Figure 1. Measurements.", fontname="hebo", fontsize=10)
+        page.insert_text((258, 198), "(a)", fontname="hebo", fontsize=10)
+        page.insert_text((258, 237), "x = y", fontsize=10)
+        data = document.tobytes()
+    with ArticlePDF(data, identifier="label-next-to-caption") as article:
+        label, equation = (
+            next(b.rect for b in article._text_cache[0] if b.text == text)
+            for text in ("(a)", "x = y")
+        )
+        (caption,) = article.get_figure_caption_rects(0)
+        assert not equation.intersects(caption)
+        assert (panel | equation).contains(caption)
+        assert article._gap_between(panel, equation) < article.FIGURE_LABEL_GAP
+        assert article.figures["1"].rect == panel | label
+
+
+@pytest.mark.parametrize("caption_x", [260, 284], ids=["existing-overlap", "shallow-overlap"])
+def test_attach_labels_beside_caption(caption_x: int) -> None:
+    """Keep opposite-edge labels and allow a shallow overlap at the near edge."""
+    panel = Rect(60, 100, 250, 220)
+    protrusion = Rect(248, 100, 270, 120)
+    with pymupdf.open() as document:
+        page = document.new_page()
+        for rect in (panel, protrusion):
+            page.draw_rect(rect, color=(0, 0, 1), fill=(0.7, 0.8, 1))
+        page.insert_text((caption_x, 142), "Figure 1. Measurements.", fontname="hebo", fontsize=10)
+        page.insert_text((45, 182), "(a)", fontname="hebo", fontsize=10)
+        page.insert_text((274, 118), "(b)", fontname="hebo", fontsize=10)
+        data = document.tobytes()
+    with ArticlePDF(data, identifier="labels-beside-caption") as article:
+        labels = {b.text: b.rect for b in article._text_cache[0]}
+        (caption,) = article.get_figure_caption_rects(0)
+        assert not any(caption.intersects(r) for r in (panel, protrusion, labels["(b)"]))
+        base = panel | protrusion
+        left = base | labels["(a)"]
+        right = left | labels["(b)"]
+        limit = article.MAX_CAPTION_FIGURE_OVERLAP
+        if caption_x == 260:
+            assert (left & caption) == (base & caption)
+            assert limit < (left & caption).width < (right & caption).width
+            assert article.figures["1"].rect == left
+        else:
+            assert 0 < (right & caption).width < limit
+            assert article.figures["1"].rect == right
