@@ -691,6 +691,8 @@ class FigureCaptionPDF:
     """Caption-only rectangles on later pages; `rect` stays on the opening page."""
     raster_figure_rect: Rect | None = None
     """For an embedded caption, the figure part of the same image."""
+    _line_rects: tuple[Rect, ...] = field(default=(), repr=False, compare=False)
+    """Bounds of the printed lines on the opening page, not the whole block."""
 
 
 @dataclass

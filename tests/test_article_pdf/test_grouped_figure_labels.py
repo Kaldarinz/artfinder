@@ -72,7 +72,8 @@ def test_multiline_label_still_attaches_in_full() -> None:
         assert article.figures["1"].rect == panel | label.rect
 
 
-def test_label_expansion_does_not_cover_caption() -> None:
+@pytest.mark.parametrize("kind", ["Figure", "Table"])
+def test_label_expansion_does_not_cover_caption(kind: str) -> None:
     """Keep a nearby panel letter, but not an equation off the lower corner."""
     panel = Rect(60, 100, 250, 220)
     with pymupdf.open() as document:
@@ -80,7 +81,7 @@ def test_label_expansion_does_not_cover_caption() -> None:
         page.draw_rect(panel, color=(0, 0, 1), fill=(0.7, 0.8, 1))
         # Put the panel letter between the caption and equation in the PDF
         # stream so the extractor puts them in separate blocks.
-        page.insert_text((60, 236), "Figure 1. Measurements.", fontname="hebo", fontsize=10)
+        page.insert_text((60, 236), f"{kind} 1. Measurements.", fontname="hebo", fontsize=10)
         page.insert_text((258, 198), "(a)", fontname="hebo", fontsize=10)
         page.insert_text((258, 237), "x = y", fontsize=10)
         data = document.tobytes()
@@ -89,11 +90,16 @@ def test_label_expansion_does_not_cover_caption() -> None:
             next(b.rect for b in article._text_cache[0] if b.text == text)
             for text in ("(a)", "x = y")
         )
-        (caption,) = article.get_figure_caption_rects(0)
+        (caption,) = (article.get_figure_caption_rects(0) if kind == "Figure"
+                      else article.get_table_caption_rects(0))
         assert not equation.intersects(caption)
         assert (panel | equation).contains(caption)
         assert article._gap_between(panel, equation) < article.FIGURE_LABEL_GAP
-        assert article.figures["1"].rect == panel | label
+        if kind == "Figure":
+            assert article.figures["1"].rect == panel | label
+        else:
+            (cluster,) = article._get_figure_clusters_from_page(0)
+            assert cluster.rect == panel | label
 
 
 @pytest.mark.parametrize("caption_x", [260, 284], ids=["existing-overlap", "shallow-overlap"])

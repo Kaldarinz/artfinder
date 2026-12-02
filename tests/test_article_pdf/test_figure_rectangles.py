@@ -26,6 +26,10 @@ EXPECTED_RECTANGLES: dict[str, dict[str, list[float]]] = json.loads(
 EXPECTED_PRIMARY_PAGES = {
     "10.1002_admi.201500801.pdf": {"2": 2},
     "10.1002_chem.201702304.pdf": {"1": 3, "2": 4, "3": 5, "4": 6},
+    "10.1002_cphc.201600863.pdf": {"1": 7, "2": 8, "3": 9, "4": 10, "5": 12},
+    "10.1002_cphc.201601083.pdf": {"1": 2, "2": 2, "3": 3, "4": 3, "5": 4, "6": 4},
+    # Figs. 1/6 and Fig. 2's x-axis title were already missed before the label barrier.
+    "10.5012_bkcs.2009.30.7.1616.pdf": {"2": 1, "3": 1, "4": 1, "5": 2},
 }
 
 # Sparse: every unlisted figure is expected to occupy only its primary page.
