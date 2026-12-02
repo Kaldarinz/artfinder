@@ -124,3 +124,31 @@ def test_attach_labels_beside_caption(caption_x: int) -> None:
         else:
             assert 0 < (right & caption).width < limit
             assert article.figures["1"].rect == right
+
+
+def test_label_does_not_merge_clusters_across_captions() -> None:
+    """The safe attachment to the second plot must not then merge the two plots."""
+    first, second = Rect(137, 55, 235, 110), Rect(45, 130, 110, 200)
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=600)
+        for rect in (first, second):
+            page.draw_rect(rect, color=(0, 0, 1), fill=(0.7, 0.8, 1))
+        page.insert_text((145, 123), "Figure 1. Measurements.", fontname="hebo", fontsize=10)
+        page.insert_text((145, 188), "Figure 2. Results.", fontname="hebo", fontsize=10)
+        page.insert_text((122, 129), "(a)", fontsize=9)
+        data = document.tobytes()
+    with ArticlePDF(data, identifier="label-bridge") as article:
+        label = next(b.rect for b in article._text_cache[0] if b.text == "(a)")
+        first_caption, second_caption = article.get_figure_caption_rects(0)
+        assert (first | label).intersects(first_caption)
+        assert article._gap_between(first, second | label) <= article.FIGURE_GRAPHICS_GAP
+        assert (first | second | label).contains(second_caption)
+        assert {k: f.rect for k, f in article.figures.items()} == {"1": first, "2": second | label}
+
+
+def test_label_merge_allows_unchanged_joint_caption_overlap() -> None:
+    """Neither cluster alone covers the caption, but their union already does."""
+    first, second = Rect(10, 10, 20, 20), Rect(20, 10, 30, 20)
+    caption = Rect(15, 11, 25, 19)
+    assert not first.contains(caption) and not second.contains(caption)
+    assert not ArticlePDF._expands_into_caption(first, first | second, caption, second=second)

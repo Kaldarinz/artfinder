@@ -436,7 +436,7 @@ class ImageInfoPDF:
             digest=info.get("digest"),
             xref=info.get("xref", 0),
             transform=Matrix(*info.get("transform", (1, 0, 0, 0, 1, 0))),
-            has_mask=info.get("has_mask", False),
+            has_mask=info.get("has-mask", info.get("has_mask", False)),
         )
 
 

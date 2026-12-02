@@ -23,6 +23,10 @@ RASTER_CAPTIONS_PDF = (
 EXPECTED_RECTANGLES: dict[str, dict[str, list[float]]] = json.loads(
     RECTANGLES_JSON.read_text(encoding="utf-8")
 )
+EXPECTED_PRIMARY_PAGES = {
+    "10.1002_admi.201500801.pdf": {"2": 2},
+    "10.1002_chem.201702304.pdf": {"1": 3, "2": 4, "3": 5, "4": 6},
+}
 
 # Sparse: every unlisted figure is expected to occupy only its primary page.
 PartBounds = dict[str, dict[str, list[tuple[int, list[float]]]]]
@@ -105,6 +109,8 @@ class TestFigureRectangles:
         with ArticlePDF(pdf_path) as article:
             figures = article.figures
             assert set(figures) == set(expected)
+            for label, page_index in EXPECTED_PRIMARY_PAGES.get(pdf_name, {}).items():
+                assert article.get_figures(page_no=page_index).get(label) is figures[label]
             for actual, golden in (
                 ({k: f.preceding_parts for k, f in figures.items() if f.preceding_parts}, PRECEDING_PARTS),
                 ({k: f.following_parts for k, f in figures.items() if f.following_parts}, FOLLOWING_PARTS),

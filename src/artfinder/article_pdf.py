@@ -24,7 +24,7 @@ from dataclasses import replace
 from difflib import SequenceMatcher
 from functools import cached_property, partial
 from itertools import accumulate, chain
-from math import floor, inf
+from math import floor, inf, isclose
 from os import PathLike
 from pathlib import Path
 from shutil import copymode, which
@@ -78,11 +78,21 @@ _Component = TypeVar("_Component", DrawingObjectPDF, ImageInfoPDF, TextBlockPDF)
 _Captioned = TypeVar("_Captioned", FigurePDF, TablePDF)
 _FigureLayer = Literal["figure", "vectors", "image", "text"]
 _InlinePayloads = dict[int, tuple[bytes, bytes | None]]
-_SidebarKey = tuple[Rect, tuple[int, ...], float]  # Position, fill color, opacity.
+_FilledFurnitureKey = tuple[Rect, tuple[int, ...], float]  # Position, fill, opacity.
 # PyMuPDF exports its encryption constants dynamically.
 _KEEP_ENCRYPTION: int = getattr(pymupdf, "PDF_ENCRYPT_KEEP")
 _DAMAGED_CAPTION_SEPARATOR = re.compile(rf"[\ufffd{TEXT_CONTROL_RANGES}]+")
 _TextSpanAnchor = tuple[str, float, tuple[float, float], tuple[float, float], int, int]
+
+
+class _RasterFurnitureKey(NamedTuple):
+    rect: Rect
+    digest: bytes
+    placement: tuple[float, float, float, float, float, float]  # Relative to visible bounds.
+
+
+
+_FurnitureKey = TypeVar("_FurnitureKey", _FilledFurnitureKey, _RasterFurnitureKey)
 
 
 class _SeparatedCaption(TextBlockPDF):
@@ -147,7 +157,11 @@ class ArticlePDF:
     FOOTER_MAX_FRACTION = 0.09
     "Maximum fraction of page height to consider for footer detection."
     SIDEBAR_MAX_FRACTION = 0.09
-    "Maximum width of a filled sidebar as a fraction of page width."
+    "Maximum width of a sidebar as a fraction of page width."
+    BACKGROUND_STRIP_MAX_FRACTION = 0.02
+    "Maximum height of a full-width raster strip as a fraction of page height."
+    MARGIN_RULE_BAND_FRACTION = 0.15
+    "Top and bottom bands in which a recurring wide filled rule can be furniture."
     RECTS_CLIP_PRECISION = 0
     "Precidion digits for clipping rects coordinates."
     MAX_IMAGE_AREA = 0.8
@@ -429,6 +443,9 @@ class ArticlePDF:
         """Drawing objects keyed by page number."""
         self._images_cache: dict[int, tuple[ImageInfoPDF, ...]] = KeyedDict(
             self._get_image_info_from_page
+        )
+        self._raster_furniture_keys_cache: dict[int, tuple[_RasterFurnitureKey | None, ...]] = (
+            KeyedDict(self._raster_furniture_keys_on_page)
         )
         self._paragraphs_cache: dict[int, tuple[Rect, ...]] = KeyedDict(
             self._get_paragraphs_from_page
@@ -1071,40 +1088,135 @@ class ArticlePDF:
             in self._running_matter_rects
         )
 
-    def _sidebar_key(
-        self, drawing: DrawingObjectPDF, page_width: float, fill: tuple[int, ...]
-    ) -> _SidebarKey | None:
-        """Identify a possible painted backplate at an unrotated page edge."""
+    def _is_sidebar(self, rect: Rect, page_width: float) -> bool:
+        """Tell whether a tall narrow rectangle sits against either page edge."""
+        return (
+            0 < rect.width <= page_width * self.SIDEBAR_MAX_FRACTION
+            and rect.height > rect.width
+            and min(abs(rect.x0), abs(rect.x1 - page_width)) <= self.MARGIN
+        )
+
+    def _filled_furniture_key(
+        self, drawing: DrawingObjectPDF, width: float, height: float,
+        fill: tuple[int, ...] | None = None,
+    ) -> _FilledFurnitureKey | None:
+        """Key a simple filled sidebar or a broad rule near a page end."""
+        if len(drawing.items) != 1 or drawing.items[0][0] != "re":
+            return None
         rect = drawing.visible_rect
-        if (
-            len(drawing.items) != 1 or drawing.items[0][0] != "re"
-            or not 0 < rect.width <= page_width * self.SIDEBAR_MAX_FRACTION
-            or rect.height <= rect.width
-            or min(abs(rect.x0), abs(rect.x1 - page_width)) > self.MARGIN
+        # A painted rectangle marking the end of the text area can sit just
+        # outside the footer band and be thicker than a stroked page hairline.
+        if not self._is_sidebar(rect, width) and not (
+            0 < rect.height <= 2 * self.MAX_HAIRLINE_WIDTH
+            and rect.width > width * self.MIN_PAGE_RULE_LENGTH
+            and (rect.y1 <= height * self.MARGIN_RULE_BAND_FRACTION
+                 or rect.y0 >= height * (1 - self.MARGIN_RULE_BAND_FRACTION))
         ):
+            return None
+        fill = self._visible_fill(drawing) if fill is None else fill
+        # A white outline on a colored fill changes its visible shape too.
+        if fill is None or (drawing.type == "fs" and drawing.stroke_opacity > 0):
             return None
         return clip_to_grid(rect, self.RECTS_CLIP_PRECISION), fill, drawing.fill_opacity
 
-    @cached_property
-    def _running_sidebar_keys(self) -> frozenset[_SidebarKey]:
-        """Find narrow edge backplates recurring in position and visible fill.
+    def _recurring_furniture_keys(
+        self, pages: Iterable[Iterable[_FurnitureKey | None]],
+    ) -> frozenset[_FurnitureKey]:
+        """Count each key at most once per page, irrespective of overpainting."""
+        counts = Counter(key for keys in pages for key in set(keys) if key is not None)
+        minimum = self.header_min_pages
+        return frozenset(key for key, count in counts.items() if count >= minimum)
 
-        These can extend down alongside the body, so they are treated separately
-        from the horizontal header and footer bands.
-        """
-        pages_of_key: dict[_SidebarKey, set[int]] = {}
-        for page_no in range(self.file.page_count):
-            width = self._page(page_no).cropbox.width
-            for drawing in self._drawings_cache[page_no]:
-                fill = self._visible_fill(drawing)
-                if fill is not None:
-                    key = self._sidebar_key(drawing, width, fill)
-                    if key is not None:
-                        pages_of_key.setdefault(key, set()).add(page_no)
-        return frozenset(
-            key for key, pages in pages_of_key.items()
-            if len(pages) >= self.header_min_pages
+    def _filled_furniture_keys_on_page(self, page_no: int) -> Iterator[_FilledFurnitureKey | None]:
+        """Supply the filled decoration candidates of a physical page."""
+        box = self._page(page_no).cropbox
+        width, height = box.width, box.height
+        for drawing in self._drawings_cache[page_no]:
+            yield self._filled_furniture_key(drawing, width, height)
+
+    @cached_property
+    def _running_filled_furniture_keys(self) -> frozenset[_FilledFurnitureKey]:
+        """Find simple margin decorations recurring in position and visible fill."""
+        return self._recurring_furniture_keys(
+            self._filled_furniture_keys_on_page(page_no) for page_no in range(self.file.page_count)
         )
+
+    def _figure_drawing_rects(
+        self, page_no: int, include: Callable[[Rect], bool], *, visible_only: bool = False,
+    ) -> Iterator[Rect]:
+        """Yield matching drawing bounds used to locate a figure, minus filled furniture."""
+        box = self._page(page_no).cropbox
+        width, height = box.width, box.height
+        can_repeat = self.file.page_count >= self.header_min_pages
+        for drawing in self._drawings_cache[page_no]:
+            rect = drawing.visible_rect
+            if not include(rect) or (visible_only and not self._is_visible_drawing(drawing)):
+                continue
+            if can_repeat and self._is_graphic_furniture(self._filled_furniture_key(drawing, width, height)):
+                continue
+            yield rect
+
+    def _raster_furniture_key(
+        self, image: ImageInfoPDF, width: float, height: float
+    ) -> _RasterFurnitureKey | None:
+        """Key a possible edge stamp or thin page-wide background strip."""
+        digest = image.digest
+        # The digest hashes the source pixmap, not its separate opacity mask.
+        if digest is None or image.has_mask:
+            return None
+        rect = image.rect
+        if not self._is_sidebar(rect, width) and not (
+            0 < rect.height <= height * self.BACKGROUND_STRIP_MAX_FRACTION
+            and abs(rect.x0) <= self.MARGIN and abs(rect.x1 - width) <= self.MARGIN
+        ):
+            return None
+        # The same source can be rotated or clipped to show different pixels.
+        m = image.transform
+        placement = (
+            round(m.a, 3), round(m.b, 3), round(m.c, 3), round(m.d, 3),
+            round(m.e - rect.x0, 3), round(m.f - rect.y0, 3),
+        )
+        return _RasterFurnitureKey(clip_to_grid(rect, self.RECTS_CLIP_PRECISION), digest, placement)
+
+    def _raster_furniture_keys_on_page(self, page_no: int) -> tuple[_RasterFurnitureKey | None, ...]:
+        """Compute rectangle and paint identity once per raster candidate."""
+        images = self._images_cache[page_no]
+        if not images or self.file.page_count < self.header_min_pages:
+            return (None,) * len(images)
+        box = self._page(page_no).cropbox
+        width, height = box.width, box.height
+        return tuple(self._raster_furniture_key(image, width, height) for image in images)
+
+    @cached_property
+    def _running_raster_furniture_keys(self) -> frozenset[_RasterFurnitureKey]:
+        """Find raster decorations recurring in position and displayed placement."""
+        return self._recurring_furniture_keys(
+            self._raster_furniture_keys_cache[page_no] for page_no in range(self.file.page_count)
+        )
+
+    def _keyed_images(self, page_no: int) -> Iterator[tuple[ImageInfoPDF, _RasterFurnitureKey | None]]:
+        """Pair raw image info with local furniture keys without checking repetition."""
+        return zip(self._images_cache[page_no], self._raster_furniture_keys_cache[page_no], strict=True)
+
+    def _is_graphic_furniture(self, key: _FilledFurnitureKey | _RasterFurnitureKey | None) -> bool:
+        """Check only the recurrence cache for the given kind of candidate."""
+        if isinstance(key, _RasterFurnitureKey):
+            return key in self._running_raster_furniture_keys
+        return key is not None and key in self._running_filled_furniture_keys
+
+    def _figure_image_rects(self, page_no: int, include: Callable[[Rect], bool]) -> Iterator[Rect]:
+        """Yield matching image bounds, excluding recurring raster furniture."""
+        for image, key in self._keyed_images(page_no):
+            if include(image.rect) and not self._is_graphic_furniture(key):
+                yield image.rect
+
+    def _has_element_for_figure(self, page_no: int, include: Callable[[Rect], bool]) -> bool:
+        """Look for text or non-furniture graphics matching a local layout test."""
+        return next(chain(
+            (r for r in self.get_text_rects(page_no, copy_rects=False) if include(r)),
+            self._figure_drawing_rects(page_no, include),
+            self._figure_image_rects(page_no, include),
+        ), None) is not None
 
     @cached_property
     def _line_number_rects(self) -> dict[int, frozenset[tuple[float, float, float, float]]]:
@@ -2545,15 +2657,20 @@ class ArticlePDF:
         )
         return self.VECTOR_FIGURE_DPI if raster_dpi is None else raster_dpi
 
-    def _has_visible_drawing(self, page_no: int, region: Rect) -> bool:
+    def _has_visible_drawing(self, page_no: int, region: Rect, *, ignore_furniture: bool = False) -> bool:
         """Include visible clipped paths and zero-area axes touching an unrotated region."""
-        for drawing in self._drawings_cache[page_no]:
-            bounds = drawing.visible_rect
-            if (bounds.x0 <= region.x1 and bounds.x1 >= region.x0
-                    and bounds.y0 <= region.y1 and bounds.y1 >= region.y0
-                    and self._is_visible_drawing(drawing)):
-                return True
-        return False
+        def touches(bounds: Rect) -> bool:
+            return (
+                bounds.x0 <= region.x1 and bounds.x1 >= region.x0
+                and bounds.y0 <= region.y1 and bounds.y1 >= region.y0
+            )
+
+        if ignore_furniture:
+            return next(self._figure_drawing_rects(page_no, touches, visible_only=True), None) is not None
+        return any(
+            touches(drawing.visible_rect) and self._is_visible_drawing(drawing)
+            for drawing in self._drawings_cache[page_no]
+        )
 
     def _raster_dpi(self, images: Iterable[ImageInfoPDF]) -> int | None:
         """
@@ -4552,19 +4669,20 @@ class ArticlePDF:
         raster_labels: set[str] = set()
         recovered: dict[int, list[FigureCaptionPDF]] = {}
         images = (
-            (page_no, image)
+            (page_no, info.rect, key)
             for page_no in range(self.file.page_count)
-            for image in self.get_image_rects(page_no, copy_rects=False)
+            for info, key in self._keyed_images(page_no)
         )
-        for page_no, image in images:
+        for page_no, image, key in images:
             if (
                 min(image.width, image.height) < self.MIN_FIGURE_SIDE
-                or image.intersects(self.header_rect)
-                or image.intersects(self.footer_rect)
                 or any(
                     self._gap_between(image, caption.rect) <= self.FIGURE_LABEL_GAP
                     for caption in clear[page_no]
                 )
+                or image.intersects(self.header_rect)
+                or image.intersects(self.footer_rect)
+                or self._is_graphic_furniture(key)
             ):
                 continue
             try:
@@ -6110,8 +6228,8 @@ class ArticlePDF:
         Internal method to get the drawings and images a figure can be made of.
 
         Left out are what only looks like part of a figure: the page furniture
-        in the header and footer bands, recurring sidebar backplates,
-        a table's ruling, a rule of the page
+        in the header and footer bands, recurring sidebars, background raster
+        strips and margin rules, a table's ruling, a rule of the page
         (a hairline most of the page wide), decoration bleeding off the page
         edge, a frame drawn around text — whole or in pieces (see
         `_frame_pieces`) — the edges of a box fitted around a
@@ -6138,9 +6256,10 @@ class ArticlePDF:
         page = self._page(page_no)
         page_rect = cast(Rect, page.rect)
         page_area = page_rect.get_area()
-        page_width = page.cropbox.width  # Drawing bounds are unrotated.
+        box = page.cropbox  # Drawing bounds are unrotated.
+        width, height = box.width, box.height
         can_repeat = self.file.page_count >= self.header_min_pages
-        candidates: list[tuple[Rect, float, _SidebarKey | None]] = []
+        candidates: list[tuple[Rect, float, _FilledFurnitureKey | _RasterFurnitureKey | None]] = []
         for drawing in self._drawings_cache[page_no]:
             fill = self._visible_fill(drawing)
             if fill is None and not self._has_visible_stroke(drawing):
@@ -6148,7 +6267,7 @@ class ArticlePDF:
             # A plot line can be painted thicker than its path is wide.
             stroke_width = drawing.width if drawing.type in ("s", "fs") else 0.0
             key = (
-                self._sidebar_key(drawing, page_width, fill)
+                self._filled_furniture_key(drawing, width, height, fill)
                 if can_repeat and fill is not None else None
             )
             candidates.append((copy(drawing.visible_rect), stroke_width, key))
@@ -6158,7 +6277,7 @@ class ArticlePDF:
         candidates = [
             candidate for i, candidate in enumerate(candidates) if i not in frame_pieces
         ]
-        candidates += [(rect, 0.0, None) for rect in self.get_image_rects(page_no)]
+        candidates.extend((copy(im.rect), 0.0, key) for im, key in self._keyed_images(page_no))
         if not candidates:
             return []
         table_rects = self.get_table_rects(page_no, copy_rects=False)
@@ -6192,7 +6311,7 @@ class ArticlePDF:
 
         result: list[Rect] = []
         possible_separators: set[int] = set()
-        for rect, stroke_width, sidebar_key in candidates:
+        for rect, stroke_width, furniture_key in candidates:
             if rect.get_area() > page_area * self.MAX_IMAGE_AREA:
                 continue
             if (
@@ -6208,37 +6327,39 @@ class ArticlePDF:
                 > page_rect.width * self.MIN_PAGE_RULE_LENGTH
             ):
                 continue
-            # An axis title can bridge a sidebar and a plot during clustering.
-            # Check for repetition only after the local page filters have passed.
-            if sidebar_key is not None and sidebar_key in self._running_sidebar_keys:
+            # A band starting no lower than this stroke's bottom matters
+            # only if it reaches the top of the stroke. Include edge contact.
+            near_obstacle = max_bottom[bisect_right(starts, rect.y1)] >= rect.y0
+            if near_obstacle:
+                if any(
+                    self._fraction_inside(rect, table) > self.MIN_TABLE_RULING_OVERLAP
+                    for table in table_rects
+                ):
+                    continue
+                if any(rect.contains(text) for text in chain(caption_rects, paragraph_rects)):
+                    continue
+                if any(self._fraction_inside(rect, frame) > 0.5 for frame in caption_frames):
+                    continue
+                if min(rect.width, rect.height) < self.MAX_HAIRLINE_WIDTH and any(
+                    self._is_beside(rect, caption)
+                    and self._gap_between(rect, caption) <= self.FIGURE_GRAPHICS_GAP
+                    for caption in caption_rects
+                ):
+                    continue
+                if any(
+                    self._fraction_inside(rect, caption) > 0.5 for caption in caption_rects
+                ):
+                    continue
+            # Before accepting or trimming a candidate, check page furniture:
+            # a sidebar can join a plot, and a margin rule can outbid it.
+            if furniture_key is not None and self._is_graphic_furniture(furniture_key):
                 continue
             if not self.header_rect.is_empty and rect.y1 <= self.header_rect.y1 + self.MARGIN:
                 continue
             if not self.footer_rect.is_empty and rect.y0 >= self.footer_rect.y0 - self.MARGIN:
                 continue
-            # Of the bands starting at or above this stroke's bottom, even
-            # the lowest ends above its top. Equality still needs checking.
-            if max_bottom[bisect_right(starts, rect.y1)] < rect.y0:
+            if not near_obstacle:
                 result.append(rect)
-                continue
-            if any(
-                self._fraction_inside(rect, table) > self.MIN_TABLE_RULING_OVERLAP
-                for table in table_rects
-            ):
-                continue
-            if any(rect.contains(text) for text in chain(caption_rects, paragraph_rects)):
-                continue
-            if any(self._fraction_inside(rect, frame) > 0.5 for frame in caption_frames):
-                continue
-            if min(rect.width, rect.height) < self.MAX_HAIRLINE_WIDTH and any(
-                self._is_beside(rect, caption)
-                and self._gap_between(rect, caption) <= self.FIGURE_GRAPHICS_GAP
-                for caption in caption_rects
-            ):
-                continue
-            if any(
-                self._fraction_inside(rect, caption) > 0.5 for caption in caption_rects
-            ):
                 continue
             # A rule spanning just the caption can be shorter than a page rule.
             if max(rect.height, stroke_width) < self.MAX_HAIRLINE_WIDTH and any(
@@ -6342,19 +6463,24 @@ class ArticlePDF:
             self._fraction_inside(rect, paragraph) > 0.5 for paragraph in paragraph_rects
         )
 
-    def _merge_clusters(self, bounds: list[Rect]) -> list[Rect]:
+    def _merge_clusters(
+        self, bounds: list[Rect], *, caption_rects: Sequence[Rect] = (),
+    ) -> list[Rect]:
         """
-        Internal method to merge clusters lying within `FIGURE_GRAPHICS_GAP` of each other.
+        Merge clusters lying within `FIGURE_GRAPHICS_GAP` of each other.
 
         Parameters
         ----------
         bounds : list[Rect]
             Graphic or cluster bounds, including zero-area paths.
+        caption_rects : Sequence[Rect]
+            Captions to protect when merging clusters brought together by labels.
+            Leave empty for the initial graphics-only merger.
 
         Returns
         -------
         list[Rect]
-            The remaining bounds, no two within reach of each other.
+            The remaining bounds after all eligible merges.
         """
 
         merged = True
@@ -6363,27 +6489,38 @@ class ArticlePDF:
             kept: list[Rect] = []
             for rect in sorted(bounds, key=lambda r: (r.y0, r.x0)):
                 for i, other in enumerate(kept):
-                    if self._gap_between(other, rect) <= self.FIGURE_GRAPHICS_GAP:
-                        kept[i] = self._span(other, rect)
-                        merged = True
-                        break
+                    if self._gap_between(other, rect) > self.FIGURE_GRAPHICS_GAP:
+                        continue
+                    span = self._span(other, rect)
+                    if caption_rects and any(
+                        self._expands_into_caption(other, span, caption, second=rect)
+                        for caption in caption_rects
+                    ):
+                        continue
+                    kept[i] = span
+                    merged = True
+                    break
                 else:
                     kept.append(rect)
             bounds = kept
         return bounds
 
     @classmethod
-    def _expands_into_caption(cls, reach: Rect, span: Rect, caption: Rect) -> bool:
-        """Tell whether a proposed label expansion adds substantial caption overlap.
+    def _expands_into_caption(
+        cls, reach: Rect, span: Rect, caption: Rect, *, second: Rect | None = None,
+    ) -> bool:
+        """Tell whether a label attachment or resulting merge adds caption overlap.
 
         Parameters
         ----------
         reach : Rect
             Cluster bounds before attaching the label.
         span : Rect
-            Bounds enclosing the cluster and the proposed label.
+            Bounds enclosing the cluster and the proposed label or second cluster.
         caption : Rect
             Caption that the expanded cluster could cover.
+        second : Rect | None
+            Other existing bounds if this is a merge rather than a label attachment.
 
         Returns
         -------
@@ -6395,9 +6532,18 @@ class ArticlePDF:
         if right - left <= cls.MAX_CAPTION_FIGURE_OVERLAP:
             return False
         top, bottom = max(span.y0, caption.y0), min(span.y1, caption.y1)
-        return bottom - top > cls.MAX_CAPTION_FIGURE_OVERLAP and (
-            left < reach.x0 or right > reach.x1 or top < reach.y0 or bottom > reach.y1
-        )
+        if bottom - top <= cls.MAX_CAPTION_FIGURE_OVERLAP or (
+            reach.x0 <= left <= right <= reach.x1 and reach.y0 <= top <= bottom <= reach.y1
+        ):
+            return False
+        if second is None:
+            return True
+        # A merge may leave the overlap unchanged even when neither input
+        # covers it alone. Compare with their union, not the bounding rectangle.
+        overlap = Rect(left, top, right, bottom)
+        first_part, second_part = reach & overlap, second & overlap
+        covered = first_part.get_area() + second_part.get_area() - (first_part & second_part).get_area()
+        return not isclose(covered, overlap.get_area())
 
     def _get_figure_clusters_from_page(
         self, page_no: int
@@ -6480,9 +6626,9 @@ class ArticlePDF:
                     bounds[i] = span
                     added = True
                     break
-            bounds = self._merge_clusters(bounds)
             if not added:
                 break
+            bounds = self._merge_clusters(bounds, caption_rects=caption_rects)
 
         result: list[FigureClusterPDF] = []
         for reach in bounds:
@@ -6984,7 +7130,7 @@ class ArticlePDF:
 
     def _raster_row_panels(self, page_no: int, crop: Rect, count: int) -> list[Rect]:
         """Return the individual images only if they account for the entire crop."""
-        images = [im.rect for im in self._images_cache[page_no] if crop.intersects(im.rect)]
+        images = list(self._figure_image_rects(page_no, crop.intersects))
         if len(images) != count:
             return []
         row = ordered_panel_row(images, tolerance=2 * self.MARGIN)
@@ -6994,7 +7140,7 @@ class ArticlePDF:
         for image in row:
             bounds.include_rect(image)
         if (bounds != crop or any(crop.intersects(b.rect) for b in self._text_cache[page_no])
-                or self._has_visible_drawing(page_no, crop)):
+                or self._has_visible_drawing(page_no, crop, ignore_furniture=True)):
             return []
         return row
 
@@ -7339,13 +7485,11 @@ class ArticlePDF:
         above_caption = Rect(
             page_rect.x0, self.header_rect.y1, page_rect.x1, caption.rect.y0
         )
-        for rect in chain(
-            self.get_text_rects(page_no, copy_rects=False),
-            self.get_drawing_rects(page_no, copy_rects=False),
-            self.get_image_rects(page_no, copy_rects=False),
-        ):
-            if above_caption.contains(rect) and not self._is_running_matter(rect):
-                return None
+        def blocks_carryover(rect: Rect) -> bool:
+            return above_caption.contains(rect) and not self._is_running_matter(rect)
+
+        if self._has_element_for_figure(page_no, blocks_carryover):
+            return None
 
         prev_page_no = page_no - 1
         figure_rect = copy(
@@ -7369,9 +7513,10 @@ class ArticlePDF:
         )
         if figure_rect.is_empty:
             return None
-        if not self.get_drawing_rects(
-            prev_page_no, clip=figure_rect, copy_rects=False
-        ) and not self.get_image_rects(prev_page_no, clip=figure_rect, copy_rects=False):
+        if next(chain(
+            self._figure_drawing_rects(prev_page_no, figure_rect.contains),
+            self._figure_image_rects(prev_page_no, figure_rect.contains),
+        ), None) is None:
             return None
         return figure_rect
 
@@ -7555,23 +7700,17 @@ class ArticlePDF:
         """
 
         gutter_left, gutter_right = gutter
-        for rect in chain(
-            self.get_text_rects(page_no, copy_rects=False),
-            self.get_drawing_rects(page_no, copy_rects=False),
-            self.get_image_rects(page_no, copy_rects=False),
-        ):
-            if rect.y1 <= figure_rect.y0 or rect.y0 >= figure_rect.y1:
-                continue
-            # Page furniture crosses the gutter by construction: a running head
-            # is one block the width of the text area, and it reaches below
-            # `header_rect`, which is a band of the page rather than the block.
-            if rect.intersects(self.header_rect) or rect.intersects(self.footer_rect):
-                continue
-            if self._is_running_matter(rect):
-                continue
-            if rect.x0 < gutter_left and rect.x1 > gutter_right:
-                return True
-        return False
+
+        def crosses(rect: Rect) -> bool:
+            # Layout evidence has to span the gutter and not be running matter.
+            return (
+                rect.y1 > figure_rect.y0 and rect.y0 < figure_rect.y1
+                and rect.x0 < gutter_left and rect.x1 > gutter_right
+                and not (rect.intersects(self.header_rect) or rect.intersects(self.footer_rect))
+                and not self._is_running_matter(rect)
+            )
+
+        return self._has_element_for_figure(page_no, crosses)
 
     def _refine_figure_rect(
         self,
@@ -7612,18 +7751,18 @@ class ArticlePDF:
         # or its caption beneath. Drawings must lie wholly within: the rules of
         # a frame or table around figure and caption alike are no part of it.
         top_free_rect = Rect(figure_rect.x0, -inf, figure_rect.x1, figure_rect.y1)
-        graphics = self.get_drawing_rects(page_no, clip=figure_rect, copy_rects=False)
-        graphics += [
-            rect
-            for rect in self.get_image_rects(page_no, copy_rects=False)
-            if figure_rect.contains(rect)
-            or (
+
+        def holds_image(rect: Rect) -> bool:
+            return figure_rect.contains(rect) or (
                 top_free_rect.contains(rect)
                 and not rect.is_empty
-                and Rect(rect).intersect(figure_rect).get_area() / rect.get_area()
-                >= self.MIN_FIGURE_IMAGE_OVERLAP
+                and self._fraction_inside(rect, figure_rect) >= self.MIN_FIGURE_IMAGE_OVERLAP
             )
-        ]
+
+        graphics = list(chain(
+            self._figure_drawing_rects(page_no, figure_rect.contains),
+            self._figure_image_rects(page_no, holds_image),
+        ))
         graphics_top = min((rect.y0 for rect in graphics), default=figure_rect.y1)
         graphics_left = min((rect.x0 for rect in graphics), default=figure_rect.x0)
         graphics_right = max((rect.x1 for rect in graphics), default=figure_rect.x1)

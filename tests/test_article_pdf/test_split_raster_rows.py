@@ -53,13 +53,16 @@ def test_scoped_export_does_not_resolve_another_legends_split(tmp_path: Path) ->
 
 @pytest.mark.parametrize("case", ["aligned", "wrong-count", "repeated-letter", "misaligned",
                                   "staggered", "different-height", "native-label", "intervening-text", "claimed",
-                                  "grouped", "ranged", "transparent", "crossing-rule", "no-images", "no-previous-images",
+                                  "grouped", "ranged", "transparent", "crossing-rule", "margin-rule",
+                                  "no-images", "no-previous-images",
                                   "rotated-previous", "rotated-local"])
 def test_split_requires_two_unclaimed_rows_and_a_matching_legend(case: str) -> None:
     with pymupdf.open() as doc:
         for n in range(2):
             page = doc.new_page(width=400, height=500)
-            top = 80 if n else 320
+            top = (70 if case == "margin-rule" else 80) if n else 320
+            if case == "margin-rule":
+                page.draw_rect(Rect(25, 72, 360, 75), color=None, fill=(0.6,) * 3)
             for col in range(2):
                 x = 70 + col * 126 + (20 if n and case == "misaligned" else 0)
                 y = top + (12 if col and case == "staggered" else 0)
@@ -93,7 +96,9 @@ def test_split_requires_two_unclaimed_rows_and_a_matching_legend(case: str) -> N
                 assert 1 not in article._figure_matches_cache
             with (patch.object(article, "_unclaimed_split_tail", wraps=article._unclaimed_split_tail) as tail,
                   patch.object(article, "_has_visible_drawing", wraps=article._has_visible_drawing) as drawing):
-                assert bool(article.figures["2"].preceding_parts) == (case in ("aligned", "transparent"))
+                assert bool(article.figures["2"].preceding_parts) == (
+                    case in ("aligned", "transparent", "margin-rule")
+                )
                 if case in ("staggered", "no-previous-images"):
                     tail.assert_not_called()
                 if case == "staggered":
